@@ -1,0 +1,198 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 54ae92e..1d76ca5 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -116,6 +116,7 @@ std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without t
+ bool g_have_previous = false;
+ std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
+ std::uint32_t g_sharp_2d = 1;
++std::uint32_t g_texfilter = 0, g_aniso = 1;  // PS2_TEXFILTER (0 as the game asks, 1 bilinear for textured triangles), PS2_ANISO (1 off, 2 to 16 reads along the long axis); see TEXFILTER in gs.wgsl
+ bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
+ 
+ std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
+@@ -5092,6 +5093,13 @@ bool init(Mode m) {
+     // PS2_SHARP_2D: how upscaled 2D art (text, icons, menus) is filtered, see SHARP in gs.wgsl: 0 plain bilinear, 1 sharp (the
+     // default), 2 sharpest
+     if (const char *sharp = std::getenv("PS2_SHARP_2D")) g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
++    // PS2_TEXFILTER=ps2|bilinear (0|1) and PS2_ANISO=1..16: texture filtering beyond the console's, for the 3D scene only (gs.wgsl, TEXFILTER)
++    if (const char *tf = std::getenv("PS2_TEXFILTER")) {
++        const std::string v = tf;
++        g_texfilter = (v == "bilinear" || v == "1" || v == "force-bilinear") ? 1u : 0u;
++    }
++    if (const char *an = std::getenv("PS2_ANISO")) g_aniso = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(an)), 1u, 16u);
++    if (g_texfilter || g_aniso > 1) std::fprintf(stderr, "[gpu] texture filtering: %s, anisotropy %ux\n", g_texfilter ? "bilinear forced" : "as the game asks", g_aniso);
+ #ifdef _WIN32
+     // Select once before starting the tile workers. The scale can change
+     // during a race, so each builder checks its current sample grid.
+@@ -5277,6 +5285,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+     const bool has_mip = shader_text.empty() || shader_text.find("override HAS_MIP") != std::string::npos;
+     const bool has_sharp = shader_text.empty() || shader_text.find("override SHARP") != std::string::npos;
+     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
++    const bool has_texfilter = shader_text.empty() || shader_text.find("override TEXFILTER") != std::string::npos;
+     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
+     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
+     const bool has_decode_tiles = shader_text.empty() || shader_text.find("override DECODE_TILES") != std::string::npos;
+@@ -5295,7 +5304,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         tiles::configure(static_cast<int>(g_scale), g_tile, false);
+     }
+     const int scale = static_cast<int>(requested_scale), tile = g_tile;
+-    const std::uint32_t sharp = g_sharp_2d;
++    const std::uint32_t sharp = g_sharp_2d, texfilter = g_texfilter, aniso = g_aniso;
+     const bool edges = g_scale_edges;
+     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
+     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
+@@ -5305,7 +5314,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         cd.compute.module = module;
+         cd.compute.entryPoint = view(kEntryPoints[entry]);
+         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
+-        WGPUConstantEntry constants[10];
++        WGPUConstantEntry constants[14];
+         std::size_t count = 0;
+         const auto set = [&](bool declared, const char *key, double value) {
+             if (!declared) return;
+@@ -5320,6 +5329,8 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         set(has_fma, "EXPLICIT_FMA", explicit_fma ? 1.0 : 0.0);
+         set(has_sharp, "SHARP", static_cast<double>(sharp));
+         set(has_edges, "EDGE_CLAMP", edges ? 1.0 : 0.0);
++        set(has_texfilter, "TEXFILTER", static_cast<double>(texfilter));
++        set(has_texfilter, "ANISO", static_cast<double>(aniso));
+         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
+         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
+         set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index 2f26d93..1e69409 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -875,6 +875,17 @@ override SHARP: u32 = 0u;
+ // PS2_SCALE_EDGES=0 turns it off)
+ override EDGE_CLAMP: bool = true;
+ var<private> sharp_sprite: bool = false;
++
++// Texture filtering beyond the console's (PS2_TEXFILTER, PS2_ANISO, gpu.cpp). TEXFILTER 0 filters as the game asks (nearest or the console's bilinear),
++// 1 filters every textured triangle bilinearly. ANISO above 1 takes up to that many bilinear reads along the long axis of the pixel's footprint in the
++// texture (and so filters bilinearly too). Only textured triangles of 3D scenes that read a texture the game uploaded: sprites and 2D art, pictures
++// the GS drew itself (the frame buffer read back, upscaled_source) and the car-shadow projection keep the filter the game chose.
++override TEXFILTER: u32 = 0u;
++override ANISO: u32 = 1u;
++var<private> tri_draw: bool = false;
++var<private> aniso_on: bool = false;
++var<private> grad_x: vec2<f32> = vec2<f32>(0.0);  // (du, dv) in texels for one step of an output pixel in x and in y
++var<private> grad_y: vec2<f32> = vec2<f32>(0.0);
+ var<private> upscaled_source: bool = false;
+ 
+ fn sharpen(f: f32) -> f32 {
+@@ -978,6 +989,37 @@ fn sample(s: Setup, uin: f32, vin: f32, subsample: u32) -> u32 {
+     return blend4(fetch_at(s, xa, ya, k), fetch_at(s, xb, ya, k), fetch_at(s, xa, yb, k), fetch_at(s, xb, yb, k), fx, fy);
+ }
+ 
++// An anisotropic read: the pixel's footprint in the texture is a parallelogram spanned by grad_x and grad_y (texels); its long side is where a
++// road or a floor seen at a slant is stretched. One bilinear read there blurs the long side (or, with no mipmaps, aliases it), so up to ANISO
++// reads are spread along it, each covering about one texel, and averaged. A pixel that covers one texel or less takes the plain read, as does one
++// whose footprint cannot be worked out. (The footprint across, the short side, is not widened: the game has no mipmaps to take it from.)
++fn sample_aniso(s: Setup, u: f32, v: f32, k: u32) -> u32 {
++    let lx = length(grad_x);
++    let ly = length(grad_y);
++    var major = grad_x;
++    var len_major = lx;
++    var len_minor = ly;
++    if (ly > lx) {
++        major = grad_y;
++        len_major = ly;
++        len_minor = lx;
++    }
++    if (!(len_major > 1.0) || !(len_major < 4096.0)) {
++        return sample(s, u, v, k);
++    }
++    let n = clamp(u32(ceil(len_major / max(len_minor, 1.0))), 1u, ANISO);
++    if (n == 1u) {
++        return sample(s, u, v, k);
++    }
++    var acc = vec4<f32>(0.0);
++    for (var i = 0u; i < n; i = i + 1u) {
++        let t = (f32(i) + 0.5) / f32(n) - 0.5;
++        acc = acc + unpack4(sample(s, u + major.x * t, v + major.y * t, k));
++    }
++    let o = vec4<u32>(clamp(floor(acc / f32(n) + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
++    return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
++}
++
+ // Mip level n of the texture as a setup of its own (raster.cpp, level_setup): its base pointer and buffer width from the table, its size
+ // (TW and TH shifted by the level, at least one texel), the region of the clamp modes 2 and 3 shifted the same way, never the decoded copy.
+ fn level_setup(s: Setup, n: u32) -> Setup {
+@@ -1254,6 +1296,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+         }
+         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
+         var base = s;
++        let shadow_projection = has(s, F_ABE) && mode(s, 12u, 8u) == 0x46u;
++        let can_filter = tri_draw && !upscaled_source && s.tbp != s.fbp && s.mip == 0u && !shadow_projection;
++        let use_aniso = can_filter && aniso_on;
++        if (can_filter && (TEXFILTER != 0u || ANISO > 1u)) {
++            base.flags = base.flags | F_BILINEAR;
++        }
+         var p = Pick(0u, 0.0, 0u);
+         if (HAS_MIP && s.mip != 0u) {
+             p = mip_pick(s, q);
+@@ -1280,7 +1328,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+                     lv = nv * f32(1u << l.th);
+                 }
+             }
+-            let c = sample(l, lu, lv, k);
++            var c = 0u;
++            if (use_aniso && n == 0u) {
++                c = sample_aniso(l, lu, lv, k);
++            } else {
++                c = sample(l, lu, lv, k);
++            }
+             if (i == 0u) {
+                 t = c;
+             } else {
+@@ -1445,8 +1498,33 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
+     return w > 0.0 || (w == 0.0 && inclusive != 0u);
+ }
+ 
++// The texture position (u, v, in texels) of a triangle shape (kind 0) at a screen position, worked out as plot() does from the interpolated s, t, q.
++fn tri_uv(p: u32, s: Setup, qx: f32, qy: f32) -> vec2<f32> {
++    let x0 = fat(p + 4u);
++    let y0 = fat(p + 5u);
++    let x1 = fat(p + 6u);
++    let y1 = fat(p + 7u);
++    let x2 = fat(p + 8u);
++    let y2 = fat(p + 9u);
++    let inv = fat(p + 10u);
++    let w0 = cross2(x1 - qx, y2 - qy, x2 - qx, y1 - qy) * inv;
++    let w1 = cross2(x2 - qx, y0 - qy, x0 - qx, y2 - qy) * inv;
++    let w2 = 1.0 - w0 - w1;
++    let t = weighted4(vertex_tex(p, 0u), vertex_tex(p, 1u), vertex_tex(p, 2u), w0, w1, w2);
++    if (has(s, F_FST)) {
++        return vec2<f32>(t.x / 16.0, t.y / 16.0);
++    }
++    var q = t.z;
++    if (q == 0.0) {
++        q = 1.0;
++    }
++    return vec2<f32>(t.x / q * f32(1u << s.tw), t.y / q * f32(1u << s.th));
++}
++
+ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+     rt_copy = false;
++    tri_draw = false;
++    aniso_on = false;
+     // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
+     let kind = data[p + 1u] & 0xFFu;
+     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
+@@ -1548,6 +1626,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+             var t = weighted4(t0, t1, t2, w0, w1, w2);
+             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
+             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, tz);
++            tri_draw = true;
++            if (ANISO > 1u && has(s, F_TME)) {
++                // the texture position one output pixel (1 / SCALE of a console pixel) over in x and in y, against the same formula at the sample
++                let px_step = 1.0 / f32(SCALE);
++                let c0 = tri_uv(p, s, qx, qy);
++                grad_x = tri_uv(p, s, qx + px_step, qy) - c0;
++                grad_y = tri_uv(p, s, qx, qy + px_step) - c0;
++                aniso_on = true;
++            }
+         }
+         case 1u {
+             let x0 = fat(p + 4u);

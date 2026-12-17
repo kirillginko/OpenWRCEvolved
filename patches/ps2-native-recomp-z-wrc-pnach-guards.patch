@@ -1,0 +1,27 @@
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -259,7 +259,23 @@
+ 
+ void apply_patches(bool boot) {
+     if (g_other_program) return;   // the patches are for the boot program's memory
++    std::uint32_t skip = 0;
+     for (const Patch &p : g_options.patches) {
++        // Place 2 is a guard, PCSX2's extended code D ("Daaaaaaa nntwvvvv", the word in `value`): the next nn lines apply only while
++        // the byte (w = 1) or 16-bit value (w = 0) at the address is equal to (t = 0), not equal to (1), below (2) or above (3) vvvv.
++        // Patches that write into code a game unpacks at boot use it to wait until that code is there.
++        if (p.place == 2) {
++            const std::uint32_t d = static_cast<std::uint32_t>(p.value);
++            const std::uint32_t test = (d >> 20) & 0xFu, want = d & 0xFFFFu;
++            const std::uint32_t have = ((d >> 16) & 0xFu) == 1u ? ld8(p.address) : ld16(p.address);
++            const bool pass = test == 0u ? have == want : test == 1u ? have != want : test == 2u ? have < want : have > want;
++            skip = pass ? 0u : d >> 24;
++            continue;
++        }
++        if (skip) {
++            --skip;
++            continue;
++        }
+         if (boot ? p.place == 1 : p.place == 0) continue;
+         switch (p.bytes) {
+         case 1: st8(p.address, static_cast<std::uint8_t>(p.value)); break;

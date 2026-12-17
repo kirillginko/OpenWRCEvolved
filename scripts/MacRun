@@ -1,0 +1,353 @@
+#!/bin/bash
+# macOS launcher for WrcRecomp.app (Contents/MacOS/WrcRecomp).
+# It runs under the bash 3.2 that ships with macOS. The pinned ps2-native-recomp
+# build scripts need bash 4 or newer, which this script finds separately.
+set -euo pipefail
+
+install=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ -d "$install/../Resources/support" ]]; then
+    support=$(cd -- "$install/../Resources/support" && pwd -P)
+    app=$(cd -- "$install/../.." && pwd -P)
+else
+    support="$install/support"
+    app=$install
+fi
+version=$(<"$support/version.txt")
+revision=157e1781de61c1b338986a8f6350024838c048f1
+runner_revision=gs-native32-20
+
+fail() { local code=$1; shift; printf '%s\n' "$*" >&2; exit "$code"; }
+usage() {
+    cat <<'HELP'
+WRC: Rally Evolved Recomp
+
+WrcRecomp --disc PATH [--data-dir PATH] [--setup-dir PATH]
+          [--prepare | --inspect-disc | --direct]
+          [--fullscreen | --windowed] [--widescreen] [--wide-camera]
+          [--presentation standard|sdl] [--vsync auto|on|off]
+          [--window-size WIDTHxHEIGHT] [--render-scale 1..4|auto]
+          [--refresh-rate disc|60] [--ntsc-pnach FILE]
+          [--texture-filter console|aniso2|aniso4|aniso8|aniso16]
+          [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft]
+          [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]
+
+Supply a retail PlayStation 2 DVD ISO. The launcher builds the runner locally.
+--ntsc-pnach takes your own PCSX2 patch file and applies its [NTSC] section, which
+switches the PAL game to its built-in 60 Hz mode. It keeps a separate cache and card.
+macOS needs the Xcode Command Line Tools and the Homebrew packages
+bash, cmake, ninja and sdl2.
+HELP
+}
+
+# Opened from Finder: show setup and play output in Terminal.
+if (($# == 0)) && [[ ! -t 0 && -z ${WRC_TERMINAL:-} && -f "$support/WrcRecomp.command" ]]; then
+    exec open -a Terminal "$support/WrcRecomp.command"
+fi
+
+disc= data=${RECOMPLAUNCHER_DATA:-} setup= mode=play direct=0
+fullscreen=0 wide_camera=0 widescreen=0 headless=0 save=1 frames=0 size= scale= presentation= vsync=auto controller= refresh=disc ntsc_pnach= texture_filter=console look=
+while (($#)); do
+    case "$1" in
+        --version) echo "WRC: Rally Evolved Recomp $version"; exit ;;
+        --help) usage; exit ;;
+        --disc|--data-dir|--setup-dir|--window-size|--render-scale|--presentation|--vsync|--frame-limit|--controller-layout|--refresh-rate|--ntsc-pnach|--texture-filter|--picture-look)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail 2 "Missing value for $1."
+            case "$1" in
+                --disc) disc=$2 ;; --data-dir) data=$2 ;; --setup-dir) setup=$2 ;;
+                --window-size) size=$2 ;; --render-scale) scale=$2 ;; --frame-limit) frames=$2 ;;
+                --vsync) vsync=$2 ;;
+                --presentation) presentation=$2 ;;
+                --controller-layout) controller=$2 ;;
+                --refresh-rate) refresh=$2 ;;
+                --ntsc-pnach) ntsc_pnach=$2 ;;
+                --texture-filter) texture_filter=$2 ;;
+                --picture-look) look=$2 ;;
+            esac
+            shift ;;
+        --prepare) mode=prepare ;; --inspect-disc) mode=inspect ;; --direct) direct=1 ;;
+        --fullscreen) fullscreen=1 ;; --windowed) fullscreen=0 ;; --widescreen) widescreen=1 ;;
+        --wide-camera) wide_camera=1; widescreen=1 ;;
+        --headless) headless=1 ;; --no-save) save=0 ;;
+        -psn_*) ;; # Older macOS versions pass a process serial number to apps.
+        -*) fail 2 "Unknown option $1." ;;
+        *) [[ -z "$disc" ]] || fail 2 "Unexpected argument $1."; disc=$1 ;;
+    esac
+    shift
+done
+
+[[ $direct == 0 || $mode == play ]] || fail 2 '--direct is a play option.'
+[[ -z "$size" || "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || fail 2 'Use a window size such as 1920x1080.'
+[[ -z "$presentation" || "$presentation" == standard || "$presentation" == sdl ]] || fail 2 'Choose standard or sdl for presentation.'
+[[ "$vsync" =~ ^(auto|on|off)$ ]] || fail 2 'Choose auto, on or off for VSync.'
+[[ "$refresh" == disc || "$refresh" == 60 ]] || fail 2 'Choose disc or 60 for the refresh rate.'
+[[ -z "$scale" || "$scale" == auto || "$scale" =~ ^[1-4]$ ]] || fail 2 'Choose auto or a render scale from 1 to 4.'
+[[ "$texture_filter" =~ ^(console|aniso(2|4|8|16))$ ]] || fail 2 'Choose console, aniso2, aniso4, aniso8 or aniso16 for texture filtering.'
+[[ -z "$look" || "$look" =~ ^(sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft)$ ]] ||
+    fail 2 'Choose sharp_edges, sharp, crisp_edges, crisp, soft_edges or soft for the picture look.'
+case "$controller" in
+    wheel-trace) controller=wheel; export PS2_WHEEL_FFB=trace ;;
+    wheel-ffb) controller=wheel; export PS2_WHEEL_FFB=1 ;;
+esac
+[[ -z "$controller" || "$controller" == classic || "$controller" == racing-triggers || "$controller" == wheel ]] ||
+    fail 2 'Unknown controller layout. Run --help for the available options.'
+[[ "$frames" =~ ^(0|[1-9][0-9]{0,5})$ && "$frames" -le 100000 ]] || fail 2 'Frame limit must be between 0 and 100000.'
+
+# Resolve a path without GNU realpath (absent before macOS 13).
+absolute() { python3 -B -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+if [[ -z "$data" ]]; then
+    # Keep data next to the app when that folder is writable, as on Windows and Linux.
+    # Apps in /Applications or run from a translocated quarantine path use Application Support.
+    base=$(dirname -- "$app")
+    if [[ -w "$base" && "$base" != /Applications && "$base" != */AppTranslocation/* ]]; then
+        data="$base/WrcRecompData"
+    else
+        data="$HOME/Library/Application Support/WrcRecomp/WrcRecompData"
+    fi
+fi
+if [[ -z "$disc" && $mode == play && $direct == 0 ]]; then
+    if [[ -r "$data/disc.txt" ]]; then disc=$(<"$data/disc.txt"); fi
+    if [[ ! -r "$disc" ]]; then
+        disc=$(osascript -e 'POSIX path of (choose file with prompt "Select your WRC: Rally Evolved PS2 disc image (ISO)" of type {"iso", "public.iso-image"})' 2>/dev/null) || exit 0
+    fi
+fi
+case "$disc" in *.[iI][sS][oO]) ;; *) fail 2 'Choose a readable retail PS2 DVD ISO.' ;; esac
+[[ -f "$disc" && -r "$disc" ]] || fail 2 'Choose a readable retail PS2 DVD ISO.'
+if [[ -n "$ntsc_pnach" ]]; then
+    [[ -f "$ntsc_pnach" && -r "$ntsc_pnach" ]] || fail 2 'Choose a readable PCSX2 patch file (.pnach) for --ntsc-pnach.'
+fi
+
+# The Xcode Command Line Tools provide clang, git and python3.
+xcode-select -p >/dev/null 2>&1 && xcrun --find clang++ >/dev/null 2>&1 ||
+    fail 3 'Install the Xcode Command Line Tools first: run "xcode-select --install" in Terminal, then start again.'
+
+disc=$(absolute "$disc")
+mkdir -p -- "$data"
+data=$(absolute "$data")
+setup=${setup:-"$data/cache/setup"}
+mkdir -p -- "$setup"
+setup=$(absolute "$setup")
+
+# macOS has no flock. A lock folder with the owner's PID serializes setup runs.
+lock="$setup/.wrc-macos.lock"
+release_lock() { rm -rf -- "$lock"; }
+until mkdir -- "$lock" 2>/dev/null; do
+    owner=$(cat -- "$lock/pid" 2>/dev/null || true)
+    if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then rm -rf -- "$lock"; continue; fi
+    if [[ -z "$owner" && -n $(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null) ]]; then rm -rf -- "$lock"; continue; fi
+    sleep 1
+done
+echo $$ >"$lock/pid"
+trap release_lock EXIT
+
+if [[ $mode != inspect ]]; then
+    mkdir -p -- "$data/logs"
+    # Homebrew installs to /opt/homebrew on Apple Silicon and /usr/local on Intel Macs.
+    brew_prefix=
+    for candidate in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local; do
+        if [[ -n "$candidate" && -x "$candidate/bin/brew" ]]; then brew_prefix=$candidate; break; fi
+    done
+    if [[ -n "$brew_prefix" ]]; then
+        export PATH="$brew_prefix/bin:$PATH"
+        export CMAKE_PREFIX_PATH="$brew_prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    fi
+    bash4=
+    for candidate in "${WRC_BASH:-}" "$brew_prefix/bin/bash" /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [[ -n "$candidate" && -x "$candidate" ]] &&
+            "$candidate" -c '((BASH_VERSINFO[0] >= 4))' 2>/dev/null; then
+            bash4=$candidate; break
+        fi
+    done
+    missing=()
+    [[ -n "$bash4" ]] || missing+=(bash)
+    command -v cmake >/dev/null || missing+=(cmake)
+    command -v ninja >/dev/null || missing+=(ninja)
+    sdl_found=0
+    IFS=: read -r -a prefixes <<<"${CMAKE_PREFIX_PATH:-}"
+    for prefix in ${prefixes[@]+"${prefixes[@]}"}; do
+        if [[ -f "$prefix/lib/cmake/SDL2/SDL2Config.cmake" ]]; then sdl_found=1; break; fi
+    done
+    ((sdl_found)) || missing+=(sdl2)
+    if ((${#missing[@]})); then
+        if [[ -z "$brew_prefix" ]]; then
+            fail 3 "Setup needs ${missing[*]}. Install Homebrew from https://brew.sh, then run: brew install ${missing[*]}"
+        fi
+        fail 3 "Setup needs ${missing[*]}. Run this in Terminal, then start again: brew install ${missing[*]}"
+    fi
+    # The upstream scripts start other scripts through /usr/bin/env bash.
+    export PATH="$(dirname -- "$bash4"):$PATH"
+    export CXX=${CXX:-$(xcrun --find clang++)} CC=${CC:-$(xcrun --find clang)}
+    # The toolchain's own clang++ (unlike /usr/bin/clang++) finds the C++ headers only through SDKROOT.
+    export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
+fi
+
+# Each patch set gets its own backend tree. Patches are applied once to a fresh
+# copy, so a repeat setup never applies a patch twice.
+patch_key=$(LC_ALL=C cat "$support"/patches/*.patch | shasum -a 256 | cut -c1-16)
+backend="$setup/macos-ps2-native-recomp-$revision-$patch_key"
+if [[ ! -f "$backend/.wrc-patched" ]]; then
+    [[ $direct == 0 ]] || fail 3 'Run --prepare with this disc before using --direct.'
+    if [[ $mode == prepare ]]; then echo 'progress 0.05 Preparing the local tools'; fi
+    staging=$(mktemp -d -- "$setup/.wrc-stage.XXXXXXXX")
+    unzip -q "$support/backend.zip" -d "$staging"
+    tree="$staging/ps2-native-recomp-$revision"
+    # Apply in byte order so the result does not depend on the player's locale.
+    while IFS= read -r patch; do
+        git -C "$tree" apply --no-index "$support/patches/$patch" ||
+            fail 3 "Unable to apply $patch to the pinned backend."
+    done < <(cd -- "$support/patches" && LC_ALL=C ls -1 -- *.patch | LC_ALL=C sort)
+    : >"$tree/.wrc-patched"
+    rm -rf -- "$backend"
+    mv -- "$tree" "$backend"
+    rmdir -- "$staging"
+    # Older patch sets serve no further purpose once a new tree is ready.
+    for old in "$setup"/macos-ps2-native-recomp-*; do
+        if [[ -d "$old" && "$old" != "$backend" ]]; then rm -rf -- "$old"; fi
+    done
+fi
+identity=$(python3 -B -I "$support/Inspect-Disc.py" "$backend" "$disc")
+if [[ $mode == inspect ]]; then printf '%s\n' "$identity"; exit; fi
+read -r serial disc_version video slot < <(python3 -c 'import json,sys; v=json.load(sys.stdin); print(*(v[k] for k in ("serial","version","video","runner_slot")))' <<<"$identity")
+serial_lower=$(printf '%s' "$serial" | tr '[:upper:]' '[:lower:]')
+runner_dir="$backend/build/native-$slot"
+runner="$runner_dir/ps2run"
+ready="$runner_dir/.wrc-ready"
+if [[ ! -x "$runner" || ! -f "$ready" || $(<"$ready") != "$runner_revision" ]]; then
+    [[ $direct == 0 ]] || fail 3 'Run --prepare with this disc before using --direct.'
+    if [[ $mode == prepare ]]; then echo 'progress 0.15 Building the native runner'; fi
+    export PS2_JOBS=${PS2_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}
+    "$bash4" "$backend/scripts/port.sh" "$slot" "$disc" --native-only --no-explore </dev/null
+    [[ -x "$runner" ]] || fail 3 'Native runner build failed.'
+    printf '%s' "$runner_revision" >"$ready"
+fi
+# The game's own NTSC mode, switched on by the [NTSC] section of the player's PCSX2 patch file. It translates
+# different code than PAL, so it gets its own cache (keyed by the converted patch list) and its own memory card.
+ntsc_list= ntsc_key=
+if [[ -n "$ntsc_pnach" ]]; then
+    [[ $serial == SCES-53247 ]] || fail 2 'The NTSC patch is for SCES-53247. This disc is a different edition.'
+    case "$ntsc_pnach" in
+        *_[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f].pnach)
+            # PCSX2 names patch files after the CRC of the executable they were written for.
+            name_crc=$(basename -- "$ntsc_pnach" .pnach | sed -E 's/.*_//' | tr '[:lower:]' '[:upper:]')
+            elf_crc=$(python3 -B -I "$backend/scripts/pnach.py" crc "$backend/games/$slot/disc/$(python3 -c 'import json,sys; print(json.load(sys.stdin)["program"])' <<<"$identity")" 2>/dev/null |
+                grep -oE '[0-9A-Fa-f]{8}' | head -n 1 | tr '[:lower:]' '[:upper:]')
+            [[ -z "$elf_crc" || "$name_crc" == "$elf_crc" ]] ||
+                fail 2 "The patch file is for CRC $name_crc, but this disc's program is $elf_crc." ;;
+    esac
+    mkdir -p -- "$data/cache/ntsc"
+    staged=$(mktemp -- "$data/cache/ntsc/.patches.XXXXXXXX")
+    if ! python3 -B -I "$support/Pnach-Runtime.py" "$ntsc_pnach" "$staged"; then
+        rm -f -- "$staged"
+        fail 2 'The NTSC patch file cannot be used. See the message above.'
+    fi
+    ntsc_key=$(shasum -a 256 <"$staged" | cut -c1-16)
+    ntsc_list="$data/cache/ntsc/patches-$ntsc_key.txt"
+    mv -f -- "$staged" "$ntsc_list"
+fi
+cache="$data/cache/macos-runtime/$revision/$slot"
+pal_cache=$cache
+if [[ -n "$ntsc_list" ]]; then cache="$cache-ntsc-$ntsc_key"; fi
+ready_message='progress 1.0 Ready to play'
+if ((!direct)); then
+    warm_options=()
+    if [[ $mode == prepare ]]; then warm_options+=(--progress); fi
+    if [[ -n "$ntsc_list" ]]; then
+        # The NTSC cache starts from the PAL one (Warm-Stage.py, seed): prepare that first. It returns at
+        # once when it is already complete.
+        python3 -B -I "$support/Warm-Stage.py" --disc "$disc" --runner "$runner" --compiler "$CXX" \
+            --cache "$pal_cache" --serial "$serial" --version "$disc_version" ${warm_options[@]+"${warm_options[@]}"} || true
+        warm_options+=(--ntsc-patches "$ntsc_list" --seed-cache "$pal_cache")
+    fi
+    python3 -B -I "$support/Warm-Stage.py" --disc "$disc" --runner "$runner" --compiler "$CXX" \
+        --cache "$cache" --serial "$serial" --version "$disc_version" ${warm_options[@]+"${warm_options[@]}"} ||
+        ready_message='progress 1.0 Setup complete. Cache preparation failed. First launch will compile during play.'
+fi
+printf '%s\n' "$disc" >"$data/disc.txt"
+release_lock
+trap - EXIT
+if [[ $mode == prepare ]]; then echo "$ready_message"; exit; fi
+
+mkdir -p -- "$data/logs"
+export PS2_EE_LIVE="$cache/ee" PS2_VU_LIVE="$cache/vu"
+export PS2_VU_DEFER_XGKICK=1 PS2_EE_LIVE_REPEATED_INTERPRET=1 PS2_LANGUAGE=${PS2_LANGUAGE:-1}
+if [[ $serial == SCES-53247 && -f "$cache/.easy-setup-monte-carlo-v1-$disc_version" ]]; then
+    export PS2_EE_INTERACTIVE="${PS2_EE_INTERACTIVE:-1}"
+    if ((headless)); then export PS2_VU_LIVE_DRAIN="${PS2_VU_LIVE_DRAIN:-1}"; fi
+fi
+if [[ $serial == SCES-53247 && -z ${PS2_INTERP_RANGE:-} ]]; then
+    export PS2_INTERP_RANGE=00257220,00257600
+fi
+export PS2_EE_CXX="${PS2_EE_CXX:-$CXX}" PS2_VU_CXX="${PS2_VU_CXX:-$CXX}"
+if ((wide_camera)); then export PS2_WIDE_CAMERA=1; fi
+if [[ -n "$size" ]]; then export PS2_WINDOW_SIZE="$size"; fi
+if [[ "$presentation" == sdl && "$headless" == 0 ]]; then
+    export PS2_SDL_RENDERER=1
+    case "$vsync" in
+        on) export SDL_RENDER_VSYNC=1 ;;
+        off) export SDL_RENDER_VSYNC=0 ;;
+    esac
+elif [[ "$presentation" == standard ]]; then
+    unset PS2_SDL_RENDERER
+fi
+case "$vsync" in
+    on) export PS2_PRESENT_MODE=fifo ;;
+    off) export PS2_PRESENT_MODE=immediate ;;
+esac
+if [[ "$scale" == auto ]]; then
+    export PS2_SCALE=2 PS2_AUTO_SCALE=1
+elif [[ -n "$scale" ]]; then
+    export PS2_SCALE="$scale" PS2_AUTO_SCALE=0
+    # As on Windows, 3x and 4x build tile lists and submit GPU work on helper threads.
+    # On an M2 Max the scripted Monte Carlo run averaged 134 frames/s at 3x and 85 at 4x with them.
+    if ((scale >= 3)); then
+        export PS2_TILE_THREAD=${PS2_TILE_THREAD:-1} PS2_GPU_SUBMIT_THREAD=${PS2_GPU_SUBMIT_THREAD:-1}
+    fi
+fi
+if [[ -n "$controller" ]]; then export PS2_PAD_PROFILE="$controller"; fi
+# Anisotropic filtering of the 3D scene (patch z-wrc-z-texture-filter). WRC already asks for bilinear
+# filtering on 71067 of the 71249 textured shapes of a Monte Carlo frame, so plain bilinear adds nothing;
+# the extra reads along slanted surfaces (roads) are what sharpen the picture.
+case "$texture_filter" in aniso*) export PS2_ANISO="${texture_filter#aniso}" ;; esac
+# How the picture is enlarged to the window (blit.wgsl; F2 cycles it and keys.ini keeps it). Given here it applies to
+# this run only. sharp_edges: bicubic with light sharpening and smoothed edges.
+if [[ -n "$look" ]]; then export PS2_LOOK="$look"; fi
+args=(--disc "$disc" --game-dir "$data" --no-record)
+# Experimental: --refresh-rate 60 runs a PAL disc on 60 Hz console timing. The PAL release has no
+# 60 Hz mode and steps its game logic 1/50 s per refresh: from the same Monte Carlo snapshot, 500
+# refreshes gave the same stage clock (6.90 s vs 6.88 s) in both modes. At 60 Hz the car, physics
+# and stage clock therefore run 20% faster than intended. Real 60 fps needs a game timestep patch.
+if [[ -n "$ntsc_list" ]]; then
+    args+=(--ntsc --patches "$ntsc_list")
+    # The [NTSC] section's height line gives the game's NTSC mode a 512 line picture like PAL's, with
+    # the HUD at its bottom; an NTSC TV shows 424 of those lines. Show the whole display rectangle.
+    export PS2_FULL_DISPLAY=${PS2_FULL_DISPLAY:-1}
+    # Code only the NTSC mode reaches is missing from the PAL translation the cache builds on. Interpreted
+    # (the interactive fallback, or the repeated-miss rule) it made a stage crawl, so compile it while the
+    # game waits: once per stage that Easy Setup did not prepare, then cached.
+    export PS2_EE_INTERACTIVE=0 PS2_EE_LIVE_REPEATED_INTERPRET=0
+    # 60 Hz leaves 16.7 ms a frame. In a Monte Carlo stage at 1x on an M2 Max the helpers took the
+    # emulation thread from 20.6 to 19.3 ms a frame (from 22.6 to 21.5 without VU0 programs built in).
+    if [[ -z "$scale" || "$scale" == 1 ]]; then
+        export PS2_TILE_THREAD=${PS2_TILE_THREAD:-1} PS2_GPU_SUBMIT_THREAD=${PS2_GPU_SUBMIT_THREAD:-1}
+    fi
+elif [[ "$video" == PAL && "$refresh" != 60 ]]; then
+    args+=(--pal)
+else
+    args+=(--ntsc)
+fi
+if ((!headless)); then args+=(--window); fi
+if ((fullscreen)); then args+=(--fullscreen); fi
+if ((widescreen)); then args+=(--widescreen); fi
+card="$data/wrc-$serial_lower.ps2"
+if [[ -n "$ntsc_list" ]]; then
+    # NTSC mode starts from a copy of the PAL card and never writes the PAL card itself.
+    ntsc_card="$data/wrc-$serial_lower-ntsc.ps2"
+    if ((save)) && [[ ! -f "$ntsc_card" && -f "$card" ]]; then cp -- "$card" "$ntsc_card"; fi
+    card=$ntsc_card
+fi
+if ((save)); then args+=(--memcard "$card"); fi
+if ((frames)); then args+=(--frames "$frames"); fi
+log=$(mktemp -- "$data/logs/runner-XXXXXXXX")
+printf 'WRC: Rally Evolved %s %s (%s)\nRunner log: %s\n' "$serial" "$disc_version" "$video" "$log"
+cd -- "$data"
+exec "$runner" "${args[@]}" >>"$log" 2>&1

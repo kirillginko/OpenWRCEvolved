@@ -1,0 +1,192 @@
+"""Launch the native Windows runner after Easy Setup has prepared the disc."""
+
+import argparse
+import os
+import re
+import runpy
+import struct
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+BACKEND_REVISION = "157e1781de61c1b338986a8f6350024838c048f1"
+RUNNER_REVISION = "gs-native32-20"
+PREPARE_FIRST = "Run --prepare with this disc before using --direct."
+INSPECTOR = Path(__file__).with_name("Inspect-Disc.py")
+
+
+def identify(backend, disc):
+    sys.path.insert(0, str(backend / "scripts"))
+    from disc import Image
+
+    inspector = runpy.run_path(str(INSPECTOR))
+    image = Image(disc)
+    with image.file:
+        identity, elf = inspector["inspect"](image)
+    return identity, inspector["runner_slot"](backend, identity, elf)
+
+
+def report_video(log_path, requested):
+    """Emit only known fields to launchers that collect console output."""
+    # Do not forward arbitrary log lines, arguments, file paths or environment values.
+    fields = {}
+    if requested in ("1", "2", "3", "4", "auto"):
+        fields["requested-scale"] = requested
+    patterns = (
+        ("window", rb"\[video\] requested [0-9]+x[0-9]+, SDL ([0-9]{1,5}x[0-9]{1,5}), .*"),
+        ("viewport", rb"\[video\] surface [0-9]+x[0-9]+, viewport ([0-9.]{3,10}x[0-9.]{3,10}) at [0-9.,-]+, aspect (4:3|16:9|wide-camera)"),
+        ("render", rb"\[video\] render ([1-4]x) ([0-9]{1,5}x[0-9]{1,5})"),
+        ("api", rb"\[gpu\] graphics API: (Vulkan|Direct3D 12|D3D12|DX12|Metal|OpenGL)(?: .*)?"),
+        ("auto-start", rb"\[video\] Auto scale starts at (2x)"),
+        ("observed-switch", rb"\[gpu\] resolution scale switched to ([1-4]x)"),
+        ("queue-error", rb"\[queue\] Startup (failed)\. Free some memory and restart the game\."),
+        ("audio-dry", rb"\[audio\] the device got .*? the queue ran dry ([0-9]{1,9}) times? .*"),
+    )
+    try:
+        # Keep post-run I/O bounded even for long sessions and verbose diagnostics.
+        with log_path.open("rb") as stream:
+            first = stream.read(65536)
+            if len(first) == 65536:
+                size = stream.seek(0, 2)
+                stream.seek(max(65536, size - 65536))
+                if size > 131072:
+                    first = first.rpartition(b"\n")[0] + b"\n"
+                    stream.seek(-1, 1)
+                    if stream.read(1) != b"\n":
+                        stream.readline(65536)
+                first += stream.read(65536)
+    except OSError:
+        return
+    for line in first.splitlines():
+        if not line.startswith((b"[video]", b"[gpu]", b"[audio]", b"[queue]")) or len(line) > 512:
+            continue
+        for key, pattern in patterns:
+            match = re.fullmatch(pattern, line)
+            if match:
+                fields[key] = "/".join(item.decode("ascii") for item in match.groups())
+                break
+    if fields:
+        try:
+            print("[report] " + " ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+        except OSError:
+            pass  # A closed launcher console must not change the runner status.
+
+
+def launch(args, disc, backend, identity, slot):
+    runner_dir = backend / "build" / f"native-{slot}"
+    runner = runner_dir / "ps2run.exe"
+    ready = runner_dir / ".wrc-ready"
+    compiler = args.SetupDirectory / "portable" / "llvm-mingw" / "bin" / "clang++.exe"
+    if not all(path.is_file() for path in (runner, ready, runner_dir / "SDL2.dll", compiler)):
+        raise OSError(PREPARE_FIRST)
+    if ready.read_text(encoding="utf-8") != RUNNER_REVISION:
+        raise OSError(PREPARE_FIRST)
+
+    player = args.DataDirectory
+    logs = player / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    temp = args.SetupDirectory / "temp"
+    temp.mkdir(parents=True, exist_ok=True)
+    cache = player / "cache" / BACKEND_REVISION / slot
+    env = os.environ.copy()
+    if not env.get("PS2_GPU_BACKEND") and (cache / ".prefer-vulkan").is_file():
+        env["PS2_GPU_BACKEND"] = "vulkan"
+    env.update(TEMP=str(temp), TMP=str(temp), PS2_EE_LIVE=str(cache / "ee"),
+               PS2_VU_LIVE=str(cache / "vu"), PS2_VU_CXX=str(compiler),
+               PS2_VU_DEFER_XGKICK="1", PS2_EE_LIVE_REPEATED_INTERPRET="1")
+    prepared = cache / f".easy-setup-monte-carlo-v1-{identity['version']}"
+    if identity["serial"] == "SCES-53247" and prepared.is_file():
+        env.setdefault("PS2_EE_INTERACTIVE", "1")
+        if args.Headless:
+            # Give the last VU batch the same bounded finish as Easy Setup.
+            env.setdefault("PS2_VU_LIVE_DRAIN", "1")
+    if identity["serial"] == "SCES-53247" and not env.get("PS2_INTERP_RANGE"):
+        env["PS2_INTERP_RANGE"] = "00257220,00257600"
+    if not env.get("PS2_LANGUAGE"):
+        env["PS2_LANGUAGE"] = "1"
+    presentation = getattr(args, "Presentation", None)
+    if not args.Headless and presentation == "sdl":
+        env["PS2_SDL_RENDERER"] = "1"
+    elif presentation == "standard":
+        env.pop("PS2_SDL_RENDERER", None)
+    if not args.Headless and getattr(args, "VSync", "auto") != "auto":
+        env["PS2_PRESENT_MODE"] = "fifo" if args.VSync == "on" else "immediate"
+    if args.RenderScale:
+        env["PS2_AUTO_SCALE"] = "1" if args.RenderScale == "auto" else "0"
+        env["PS2_SCALE"] = "2" if args.RenderScale == "auto" else args.RenderScale
+    if args.ControllerLayout:
+        env["PS2_PAD_PROFILE"] = args.ControllerLayout
+    if not args.Headless and presentation == "sdl" and getattr(args, "VSync", "auto") != "auto":
+        env["SDL_RENDER_VSYNC"] = "1" if args.VSync == "on" else "0"
+    if not args.Headless and args.RenderScale in ("3", "4"):
+        env.setdefault("PS2_TILE_THREAD", "1")
+        env.setdefault("PS2_GPU_SUBMIT_THREAD", "1")
+    if args.WindowSize:
+        env["PS2_WINDOW_SIZE"] = args.WindowSize
+
+    command = [str(runner), "--disc", disc.as_posix(), "--game-dir", str(player), "--no-record",
+               "--pal" if identity["video"] == "PAL" else "--ntsc"]
+    if not args.Headless:
+        command.append("--window")
+    if args.Fullscreen:
+        command.append("--fullscreen")
+    if getattr(args, "WideCamera", False):
+        env["PS2_WIDE_CAMERA"] = "1"
+    if args.Widescreen or getattr(args, "WideCamera", False):
+        command.append("--widescreen")
+    if not args.NoSave:
+        command.extend(("--memcard", str(player / f"wrc-{identity['serial'].lower()}.ps2")))
+    if args.FrameLimit:
+        command.extend(("--frames", str(args.FrameLimit)))
+
+    (player / "disc.txt").write_text(str(disc), encoding="utf-8")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    stderr_path = logs / f"runner-{stamp}.stderr.log"
+    print(f"WRC: Rally Evolved {identity['serial']} {identity['version']} ({identity['video']})")
+    print(f"Runner log: logs/{stderr_path.name}", flush=True)
+    with stderr_path.open("wb") as errors, (logs / f"runner-{stamp}.stdout.log").open("wb") as output:
+        status = subprocess.run(command, cwd=player, env=env, stdout=output, stderr=errors,
+                                creationflags=subprocess.CREATE_NO_WINDOW, check=False).returncode
+    report_video(stderr_path, args.RenderScale)
+    if status:
+        print(f"The runner stopped with exit code {status}. See {stderr_path}.", file=sys.stderr)
+        return 3
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for path in ("Disc", "DataDirectory", "SetupDirectory"):
+        parser.add_argument(f"-{path}", required=True, type=Path)
+    for flag in ("Fullscreen", "Widescreen", "WideCamera", "Headless", "NoSave"):
+        parser.add_argument(f"-{flag}", action="store_true")
+    parser.add_argument("-WindowSize")
+    parser.add_argument("-Presentation", type=str.lower, choices=("standard", "sdl"))
+    parser.add_argument("-VSync", type=str.lower, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("-RenderScale", choices=("1", "2", "3", "4", "auto"))
+    parser.add_argument("-ControllerLayout", choices=("classic", "racing-triggers", "wheel"))
+    parser.add_argument("-FrameLimit", type=int, default=0)
+    args = parser.parse_args()
+    if args.WindowSize and not re.fullmatch(r"[0-9]{3,4}x[0-9]{3,4}", args.WindowSize):
+        parser.error("Use a window size such as 1920x1080.")
+    if not 0 <= args.FrameLimit <= 100000:
+        parser.error("Frame limit must be between 0 and 100000.")
+
+    backend = args.SetupDirectory / f"ps2-native-recomp-{BACKEND_REVISION}"
+    disc = args.Disc.resolve()
+    if not backend.is_dir():
+        parser.exit(3, PREPARE_FIRST + "\n")
+    try:
+        identity, slot = identify(backend, disc)
+    except (OSError, ValueError, struct.error) as error:
+        parser.exit(2, f"WRC disc inspection failed. {error}\n")
+    try:
+        return launch(args, disc, backend, identity, slot)
+    except OSError as error:
+        parser.exit(3, f"Windows direct launch failed. {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,62 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -81,8 +81,10 @@ std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smod
+     const std::uint32_t mode = hw::crt_mode();
+     if (mode != 0u && mode != 2u && mode != 3u) return dh;
+     const std::uint32_t scale = (smode2 & 1u) ? 2u : 1u;
+-    const std::uint32_t lines = (ps2::g_options.pal ? 288u : 240u) * scale;
+-    const std::uint32_t top = (ps2::g_options.pal ? 36u : 25u) * scale, span = (ps2::g_options.pal ? 256u : 224u) * scale;
++    // The geometry of the mode the game set, not the refresh rate --ntsc / --pal force (a PAL picture at 60 Hz must not be cut to NTSC's 240 lines).
++    const bool pal = hw::pal_geometry();
++    const std::uint32_t lines = (pal ? 288u : 240u) * scale;
++    const std::uint32_t top = (pal ? 36u : 25u) * scale, span = (pal ? 256u : 224u) * scale;
+     const std::uint32_t below = dy > top ? std::min(dy - top, span) : 0u;
+     return std::min({dh, lines, below ? span - below : lines});
+ }
+diff --git a/runtime/src/hw.cpp b/runtime/src/hw.cpp
+--- a/runtime/src/hw.cpp
++++ b/runtime/src/hw.cpp
+@@ -262,6 +262,11 @@ void gs_set_imr(std::uint64_t value) { gs::write_privileged(0x12001010u, value);
+ 
+ std::uint32_t crt_mode() { return __atomic_load_n(&g_crt[1], __ATOMIC_RELAXED); }
+ 
++bool pal_geometry() {
++    const std::uint32_t mode = crt_mode();
++    return mode == 3u || (mode != 2u && g_options.pal);
++}
++
+ void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field) {
+     g_crt[0] = interlace;
+     __atomic_store_n(&g_crt[1], mode, __ATOMIC_RELAXED); // the window or render thread reads it (crt_mode)
+diff --git a/runtime/src/hw.hpp b/runtime/src/hw.hpp
+--- a/runtime/src/hw.hpp
++++ b/runtime/src/hw.hpp
+@@ -57,6 +57,10 @@ void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field
+ // The video mode of the last SetGsCrt call (0 when it was never called): 2 NTSC, 3 PAL, 0x50 480p, 0x51 1080i, 0x52 720p, VGA modes
+ // above. Safe to read from the window and render threads.
+ std::uint32_t crt_mode();
++// Whether the picture and the line timing are the PAL ones. They follow the video mode the game set (SetGsCrt), not the refresh rate that
++// --pal / --ntsc force: a PAL disc run at 60 Hz still draws its PAL picture, only the frames come faster. Before the first SetGsCrt (and for the
++// modes that are neither NTSC nor PAL) the rate flag decides, as it did.
++bool pal_geometry();
+ 
+ std::uint32_t read32(std::uint32_t a);
+ // INTC_STAT read straight from the memory slow path (the game's waiting loops hammer it), with the waiting-loop skip of hw.cpp
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -479,7 +479,12 @@ std::uint64_t rtc_seconds() {
+     return static_cast<std::uint64_t>(std::time(nullptr));
+ }
+ 
+-std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 625u : 525u); }
++// The line period is the one of the video mode the game set (PAL 625 lines at 50 Hz, NTSC 525 at 60), whatever refresh rate --pal / --ntsc force,
++// so a guest that counts H-blanks (timer 0) still measures real time when a PAL disc runs at 60 Hz.
++std::uint64_t hblank_cycles() {
++    const bool pal = hw::pal_geometry();
++    return kEeClock / (pal ? 50u : 60u) * 2u / (pal ? 625u : 525u);
++}
+ 
+ void set_budget(Cpu &c, std::int64_t cycles) {
+     g_base = now();

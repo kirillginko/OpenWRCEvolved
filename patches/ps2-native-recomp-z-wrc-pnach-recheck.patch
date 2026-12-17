@@ -1,0 +1,41 @@
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index d1c33b7..2091260 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -8,6 +8,7 @@
+ #include "hw.hpp"
+ #include "gs/gpu/hwdraw.hpp"
+ #include "interp.hpp"
++#include "dispatch_cache.hpp"
+ #include "iop/iop.hpp"
+ #include "iop/sif.hpp"
+ #include "iop/sio2.hpp"
+@@ -260,6 +261,7 @@ void program_after_load();
+ void apply_patches(bool boot) {
+     if (g_other_program) return;   // the patches are for the boot program's memory
+     std::uint32_t skip = 0;
++    bool changed = false;
+     for (const Patch &p : g_options.patches) {
+         // Place 2 is a guard, PCSX2's extended code D ("Daaaaaaa nntwvvvv", the word in `value`): the next nn lines apply only while
+         // the byte (w = 1) or 16-bit value (w = 0) at the address is equal to (t = 0), not equal to (1), below (2) or above (3) vvvv.
+@@ -278,12 +280,16 @@ void apply_patches(bool boot) {
+         }
+         if (boot ? p.place == 1 : p.place == 0) continue;
+         switch (p.bytes) {
+-        case 1: st8(p.address, static_cast<std::uint8_t>(p.value)); break;
+-        case 2: st16(p.address, static_cast<std::uint16_t>(p.value)); break;
+-        case 4: st32(p.address, static_cast<std::uint32_t>(p.value)); break;
+-        default: st64(p.address, p.value); break;
++        case 1: changed |= ld8(p.address) != static_cast<std::uint8_t>(p.value); st8(p.address, static_cast<std::uint8_t>(p.value)); break;
++        case 2: changed |= ld16(p.address) != static_cast<std::uint16_t>(p.value); st16(p.address, static_cast<std::uint16_t>(p.value)); break;
++        case 4: changed |= ld32(p.address) != static_cast<std::uint32_t>(p.value); st32(p.address, static_cast<std::uint32_t>(p.value)); break;
++        default: changed |= ld64(p.address) != p.value; st64(p.address, p.value); break;
+         }
+     }
++    // A patch that rewrites code the game already runs (a guarded line, once the game has unpacked that code) acts like the game's own
++    // code write followed by FlushCache: native code matched to the old words must be matched again, or it keeps running the old code.
++    // (WRC's NTSC height, 0x3064B8, landed in memory but the reused PAL translation kept drawing 420 lines.)
++    if (changed) invalidate_window_instances();
+ }
+ 
+ // PS2_TRACK=address,length (hex, bytes of main memory): at every frame print the words of that range that changed since the

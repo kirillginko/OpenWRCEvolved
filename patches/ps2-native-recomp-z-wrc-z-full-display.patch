@@ -1,0 +1,15 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 0ac8430..a3fc20b 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -80,6 +80,10 @@ bool trace_display() {
+ std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smode2) {
+     const std::uint32_t mode = hw::crt_mode();
+     if (mode != 0u && mode != 2u && mode != 3u) return dh;
++    // PS2_FULL_DISPLAY=1 shows the whole display rectangle (at most PAL's 576 lines) instead of what a TV of the mode shows. For a PAL game
++    // switched to its own NTSC mode by a patch that keeps the PAL frame buffer: its HUD stays at the bottom of the 512 line picture.
++    static const bool full = [] { const char *v = std::getenv("PS2_FULL_DISPLAY"); return v && *v && *v != '0'; }();
++    if (full) return std::min(dh, 576u);
+     const std::uint32_t scale = (smode2 & 1u) ? 2u : 1u;
+     // The geometry of the mode the game set, not the refresh rate --ntsc / --pal force (a PAL picture at 60 Hz must not be cut to NTSC's 240 lines).
+     const bool pal = hw::pal_geometry();
