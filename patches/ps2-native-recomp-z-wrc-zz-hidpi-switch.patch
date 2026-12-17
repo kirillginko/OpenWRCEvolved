@@ -1,0 +1,16 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index ed7ca10..b992294 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2035,7 +2035,10 @@ bool open_window(bool fullscreen) {
+     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
+     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
+     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
+-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
++    // PS2_HIDPI=0: a window of the screen's points, not its pixels (a Retina panel then doubles the picture itself). The game's picture has
++    // 512 lines, and enlarging it to every pixel of a 3456 x 2234 panel cost the GPU 3.5 ms a frame in a WRC stage, a fifth of its 60 Hz budget.
++    static const bool hidpi = [] { const char *v = std::getenv("PS2_HIDPI"); return !v || *v != '0'; }();
++    Uint32 flags = SDL_WINDOW_RESIZABLE | (hidpi ? SDL_WINDOW_ALLOW_HIGHDPI : 0u) | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+ #ifdef __APPLE__
+     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+ #endif

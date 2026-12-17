@@ -133,15 +133,38 @@ Measured on Apple Silicon at 1x: from the Monte Carlo SS1 start, the stage clock
 
 ### Texture filtering
 
-`--texture-filter aniso4`, `aniso8` or `aniso16` (default `console`) adds anisotropic filtering to the 3D scene (`ps2-native-recomp-z-wrc-z-texture-filter.patch`). It takes up to that many reads along surfaces seen at a slant, which sharpens the road ahead. The game already asks for bilinear filtering on almost every 3D texture (71067 of 71249 textured shapes in a Monte Carlo frame), so plain forced bilinear changes nothing and is not offered. Sprites, the HUD, pictures the GS drew itself and the car shadow keep the game's own filter.
+`--texture-filter aniso4`, `aniso8` or `aniso16` (default `console`) adds anisotropic filtering to the 3D scene (`ps2-native-recomp-z-wrc-z-texture-filter.patch`). It takes up to that many reads along surfaces seen at a slant, which sharpens the road ahead. The game already asks for bilinear filtering on almost every 3D texture (71067 of 71249 textured shapes in a Monte Carlo frame), so plain forced bilinear changes nothing and is not offered. Sprites, the HUD, pictures the GS drew itself, the car shadow and additive shapes (headlights, lamps, glows) keep the game's own filter: under the extra reads the small bright textures of lights showed a dither-like speckle. The game is not interlaced on screen: it sets field mode (SMODE2 0x1) and draws full 512-line frames, which the runtime shows whole every refresh, and the GPU renderer applies no PS2 dither. `ps2-native-recomp-z-wrc-zz-aniso-speed.patch` makes the filter cheaper: where the texture is shrunk both ways it takes twice as many point reads instead of bilinear ones, and it works out the footprint from values it already holds. Over 40 s of Monte Carlo SS1 at 1x with the wide camera the frame took 8.8 ms without the filter, 10.6 ms at 2x, 11.1 ms at 4x and 11.5 ms at 8x; a fullscreen run at 8x showed 2397 new pictures in 2400 refreshes.
 
 ### 60 fps on a Mac screen
 
 Measured on an M2 Max (3456x2234 display) from a Monte Carlo SS1 snapshot while driving, with the game's NTSC mode: at internal 1x a threaded run needs 8.9 ms per frame, and a fullscreen window run with the wide camera, VSync and the sharp look showed 1797 new pictures in 1800 refreshes with no audio stretching. Higher internal scales are limited by the GPU painter (about 24 ms per frame at 2x and 45 ms at 3x), so for full screen use 1x and let the picture look scale it: `--picture-look sharp_edges` (bicubic with light sharpening and smoothed edges; F2 cycles the looks) and `--vsync on`. `ps2-native-recomp-z-wrc-z-perf-decode-share.patch` replaces a quadratic search in the drawing thread's texture-decode planning (frames identical, about 2.4 ms less per frame on a single thread).
 
+### Heavy stages (Sweden)
+
+Measured again on a charged M2 Max with nothing else running, the heavy Sweden stretch (fullscreen, wide camera, 1x) held full speed with the filter off (19.78 s of game time in 19.69 s) and at 2x (19.73 s); 4x reached 98 % and 8x 96 %. Use 2x there. The numbers below were taken with a second, paused copy of the game running and understate the speed. Later in Sweden SS1 the GPU needs more than a 60 Hz frame at 1x (profile in a fullscreen window: raster 15.3 ms, texture uploads 4.9 ms,
+present 3.5 ms). The launcher therefore draws the window at the screen's points rather than its Retina pixels (`PS2_HIDPI=0`,
+`ps2-native-recomp-z-wrc-zz-hidpi-switch.patch`): the picture has 512 lines either way, and the present step drops to 1.6 ms. On an M2 Max the
+heavy stretch went from 86 % to 95 % of full speed (98 % with the crisp look); it does not yet hold 60 there. Tried without a gain: a larger
+texture-decode cache, decoding more textures, loading each tile's shapes into workgroup memory, a cheaper anisotropy footprint
+(the filter itself is now cheaper, see Texture filtering). `PS2_HIDPI=1` restores full Retina resolution.
+
+### Generated mipmaps
+
+WRC uploads no mipmaps, so a distant gravel or snow texture shrinks to one texel out of many per pixel and crawls in motion like a dither pattern
+(the frames are progressive: no interlace or dither pattern shows between even and odd lines). `--mipmaps on` (`PS2_GENMIP=1`,
+`ps2-native-recomp-z-wrc-zz-mipmaps.patch`) builds a chain of smaller copies for every texture in the decode cache and has 3D triangles read the
+nearest level for their footprint; `--mipmaps trilinear` (`PS2_GENMIP=2`) blends two levels. On an M2 Max at 1x with the 2x filter, fullscreen:
+the heavy Sweden stretch kept full speed with `on` (19.78 s of game time in 19.69 s) and Monte Carlo SS1 too (20.00 s in 19.90 s); `trilinear`
+cost about 3 ms of GPU time a frame there (86 % speed). Textures with clamp regions, the game's own mip levels and pictures the GS drew keep
+the old filter. The decode cache grew from 32 to 64 MB for the larger blocks.
+
+`ps2-native-recomp-z-wrc-zz-hw-card.patch` is the experimental hardware renderer work (off unless `PS2_GPU_HW=1`): 32-bit depth below 2^24,
+the internal scales above 1, WRC's shadow blend at 1x, wide routing. At 2x it reached about 82 % of full speed in Sweden (66 % with the
+painter); close-up 32-bit depth stays on the painter because float depth cannot hold it (a two-part mapping striped the road).
+
 ### WRC Launcher
 
-`WRC Launcher.app` sits next to `WrcRecomp.app` and offers Play and Settings: game mode (NTSC 60 Hz with your patch file, or PAL 50 Hz), picture format, internal resolution, texture filtering, scaling to the screen (picture look) and display. It always asks for VSync. It starts `WrcRecomp` in Terminal with the matching arguments. Settings are stored with `defaults` in `io.github.pipeknight.wrc-launcher`; set `datadir` there to use an existing data folder.
+`WRC Launcher.app` sits next to `WrcRecomp.app`: one window with every option as a group of radio buttons (game mode with a Choose button for your patch file, picture format, internal resolution, texture filtering, distant textures, scaling to the screen and display), then Play. It is a small SwiftUI app (`scripts/WrcLauncher.swift`, built for Apple silicon and Intel, macOS 13 and up). It starts `WrcRecomp` in Terminal with the matching arguments and always asks for VSync; `WRC Launcher.app/Contents/MacOS/WRC Launcher --print-command` shows that command. Settings are stored with `defaults` in `io.github.pipeknight.wrc-launcher`; set `datadir` there to use an existing data folder.
 
 Status: the patched runtime, window, controller and wheel code build on Apple Silicon (macOS 15, Xcode clang 17). The launcher prepares the patched backend and rejects invalid discs. The backend's virtual controller test passes 61 of 62 checks. The one failure, a rumble stop request, also occurs without these patches when SDL2 is Homebrew's SDL3 compatibility layer. Gameplay, stage completion, audio and save reload have not been verified on a Mac yet. Intel Macs use the same scripts but have not been built or tested.
 

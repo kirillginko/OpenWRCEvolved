@@ -1,0 +1,84 @@
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index 1e69409..a42d049 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -1011,12 +1011,22 @@ fn sample_aniso(s: Setup, u: f32, v: f32, k: u32) -> u32 {
+     if (n == 1u) {
+         return sample(s, u, v, k);
+     }
++    // Where the texture is shrunk both ways (one pixel covers more than a texel across the footprint too), point reads, twice as many and
++    // half as far apart, give the same box along it for half the texel fetches (a point read is one fetch through the emulated memory
++    // layout, a bilinear one four). Where it is shrunk only along the footprint (the road near the car) the bilinear reads stay: point
++    // reads there showed single texels as blocks.
++    let point = len_minor >= 1.0;
++    var p = s;
++    if (point) {
++        p.flags = p.flags & ~F_BILINEAR;
++    }
++    let m = select(n, 2u * n, point);
+     var acc = vec4<f32>(0.0);
+-    for (var i = 0u; i < n; i = i + 1u) {
+-        let t = (f32(i) + 0.5) / f32(n) - 0.5;
+-        acc = acc + unpack4(sample(s, u + major.x * t, v + major.y * t, k));
++    for (var i = 0u; i < m; i = i + 1u) {
++        let t = (f32(i) + 0.5) / f32(m) - 0.5;
++        acc = acc + unpack4(sample(p, u + major.x * t, v + major.y * t, k));
+     }
+-    let o = vec4<u32>(clamp(floor(acc / f32(n) + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
++    let o = vec4<u32>(clamp(floor(acc / f32(m) + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
+     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+ }
+ 
+@@ -1297,7 +1307,10 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
+         var base = s;
+         let shadow_projection = has(s, F_ABE) && mode(s, 12u, 8u) == 0x46u;
+-        let can_filter = tri_draw && !upscaled_source && s.tbp != s.fbp && s.mip == 0u && !shadow_projection;
++        // Additive shapes (Cs * As + Cd: headlights, lamps, glows) keep the game's filter too: their small bright textures speckled
++        // under the extra reads (a different read count from one pixel to the next shows as a dither pattern).
++        let additive = has(s, F_ABE) && mode(s, 12u, 8u) == 0x48u;
++        let can_filter = tri_draw && !upscaled_source && s.tbp != s.fbp && s.mip == 0u && !shadow_projection && !additive;
+         let use_aniso = can_filter && aniso_on;
+         if (can_filter && (TEXFILTER != 0u || ANISO > 1u)) {
+             base.flags = base.flags | F_BILINEAR;
+@@ -1498,6 +1511,18 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
+     return w > 0.0 || (w == 0.0 && inclusive != 0u);
+ }
+ 
++// The texture position (u, v, in texels) from interpolated s, t, q (as plot() works it out).
++fn uv_of(s: Setup, t: vec4<f32>) -> vec2<f32> {
++    if (has(s, F_FST)) {
++        return vec2<f32>(t.x / 16.0, t.y / 16.0);
++    }
++    var q = t.z;
++    if (q == 0.0) {
++        q = 1.0;
++    }
++    return vec2<f32>(t.x / q * f32(1u << s.tw), t.y / q * f32(1u << s.th));
++}
++
+ // The texture position (u, v, in texels) of a triangle shape (kind 0) at a screen position, worked out as plot() does from the interpolated s, t, q.
+ fn tri_uv(p: u32, s: Setup, qx: f32, qy: f32) -> vec2<f32> {
+     let x0 = fat(p + 4u);
+@@ -1629,10 +1654,18 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+             tri_draw = true;
+             if (ANISO > 1u && has(s, F_TME)) {
+                 // the texture position one output pixel (1 / SCALE of a console pixel) over in x and in y, against the same formula at the sample
++                // (tri_uv's arithmetic on the vertex values this case already holds: the two extra tri_uv calls read all three vertices again
++                // for every pixel and cost more than the reads along the footprint)
+                 let px_step = 1.0 / f32(SCALE);
+-                let c0 = tri_uv(p, s, qx, qy);
+-                grad_x = tri_uv(p, s, qx + px_step, qy) - c0;
+-                grad_y = tri_uv(p, s, qx, qy + px_step) - c0;
++                let ax = qx + px_step;
++                let by = qy + px_step;
++                let w0x = cross2(x1 - ax, y2 - qy, x2 - ax, y1 - qy) * inv;
++                let w1x = cross2(x2 - ax, y0 - qy, x0 - ax, y2 - qy) * inv;
++                let w0y = cross2(x1 - qx, y2 - by, x2 - qx, y1 - by) * inv;
++                let w1y = cross2(x2 - qx, y0 - by, x0 - qx, y2 - by) * inv;
++                let c0 = uv_of(s, weighted4(t0, t1, t2, w0, w1, w2));
++                grad_x = uv_of(s, weighted4(t0, t1, t2, w0x, w1x, 1.0 - w0x - w1x)) - c0;
++                grad_y = uv_of(s, weighted4(t0, t1, t2, w0y, w1y, 1.0 - w0y - w1y)) - c0;
+                 aniso_on = true;
+             }
+         }

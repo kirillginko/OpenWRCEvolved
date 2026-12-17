@@ -29,6 +29,7 @@ WrcRecomp --disc PATH [--data-dir PATH] [--setup-dir PATH]
           [--refresh-rate disc|60] [--ntsc-pnach FILE]
           [--texture-filter console|aniso2|aniso4|aniso8|aniso16]
           [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft]
+          [--mipmaps off|on|trilinear]
           [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]
 
 Supply a retail PlayStation 2 DVD ISO. The launcher builds the runner locally.
@@ -45,12 +46,12 @@ if (($# == 0)) && [[ ! -t 0 && -z ${WRC_TERMINAL:-} && -f "$support/WrcRecomp.co
 fi
 
 disc= data=${RECOMPLAUNCHER_DATA:-} setup= mode=play direct=0
-fullscreen=0 wide_camera=0 widescreen=0 headless=0 save=1 frames=0 size= scale= presentation= vsync=auto controller= refresh=disc ntsc_pnach= texture_filter=console look=
+fullscreen=0 wide_camera=0 widescreen=0 headless=0 save=1 frames=0 size= scale= presentation= vsync=auto controller= refresh=disc ntsc_pnach= texture_filter=console look= mipmaps=off
 while (($#)); do
     case "$1" in
         --version) echo "WRC: Rally Evolved Recomp $version"; exit ;;
         --help) usage; exit ;;
-        --disc|--data-dir|--setup-dir|--window-size|--render-scale|--presentation|--vsync|--frame-limit|--controller-layout|--refresh-rate|--ntsc-pnach|--texture-filter|--picture-look)
+        --disc|--data-dir|--setup-dir|--window-size|--render-scale|--presentation|--vsync|--frame-limit|--controller-layout|--refresh-rate|--ntsc-pnach|--texture-filter|--picture-look|--mipmaps)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail 2 "Missing value for $1."
             case "$1" in
                 --disc) disc=$2 ;; --data-dir) data=$2 ;; --setup-dir) setup=$2 ;;
@@ -62,6 +63,7 @@ while (($#)); do
                 --ntsc-pnach) ntsc_pnach=$2 ;;
                 --texture-filter) texture_filter=$2 ;;
                 --picture-look) look=$2 ;;
+                --mipmaps) mipmaps=$2 ;;
             esac
             shift ;;
         --prepare) mode=prepare ;; --inspect-disc) mode=inspect ;; --direct) direct=1 ;;
@@ -82,6 +84,7 @@ done
 [[ "$refresh" == disc || "$refresh" == 60 ]] || fail 2 'Choose disc or 60 for the refresh rate.'
 [[ -z "$scale" || "$scale" == auto || "$scale" =~ ^[1-4]$ ]] || fail 2 'Choose auto or a render scale from 1 to 4.'
 [[ "$texture_filter" =~ ^(console|aniso(2|4|8|16))$ ]] || fail 2 'Choose console, aniso2, aniso4, aniso8 or aniso16 for texture filtering.'
+[[ "$mipmaps" =~ ^(off|on|trilinear)$ ]] || fail 2 'Choose off, on or trilinear for mipmaps.'
 [[ -z "$look" || "$look" =~ ^(sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft)$ ]] ||
     fail 2 'Choose sharp_edges, sharp, crisp_edges, crisp, soft_edges or soft for the picture look.'
 case "$controller" in
@@ -311,6 +314,12 @@ case "$texture_filter" in aniso*) export PS2_ANISO="${texture_filter#aniso}" ;; 
 # How the picture is enlarged to the window (blit.wgsl; F2 cycles it and keys.ini keeps it). Given here it applies to
 # this run only. sharp_edges: bicubic with light sharpening and smoothed edges.
 if [[ -n "$look" ]]; then export PS2_LOOK="$look"; fi
+# Generated mipmaps (patch z-wrc-zz-mipmaps): WRC has none, so distant gravel and snow, one texel out of many per pixel, crawled like a dither
+# pattern. "on" reads the nearest level (full speed in a heavy Sweden stretch at 1x); "trilinear" blends two levels (about 3 ms more a frame there).
+case "$mipmaps" in on) export PS2_GENMIP=1 ;; trilinear) export PS2_GENMIP=2 ;; esac
+# Draw the window at the screen's points, not its Retina pixels (patch z-wrc-zz-hidpi-switch): the picture has 512 lines, and enlarging it
+# to all 3456 x 2234 pixels cost 3.5 ms of GPU time a frame. In a heavy Sweden stretch at 1x this took the game from 86 % to 95 % speed.
+export PS2_HIDPI=${PS2_HIDPI:-0}
 args=(--disc "$disc" --game-dir "$data" --no-record)
 # Experimental: --refresh-rate 60 runs a PAL disc on 60 Hz console timing. The PAL release has no
 # 60 Hz mode and steps its game logic 1/50 s per refresh: from the same Monte Carlo snapshot, 500

@@ -1,0 +1,314 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index bb6a0a4..11bb532 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -116,7 +116,12 @@ std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without t
+ bool g_have_previous = false;
+ std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
+ std::uint32_t g_sharp_2d = 1;
+-std::uint32_t g_texfilter = 0, g_aniso = 1;  // PS2_TEXFILTER (0 as the game asks, 1 bilinear for textured triangles), PS2_ANISO (1 off, 2 to 16 reads along the long axis); see TEXFILTER in gs.wgsl
++std::uint32_t g_texfilter = 0, g_aniso = 1;
++// PS2_GENMIP=1: textures kept in the decode cache get a chain of smaller copies (generated mipmaps, built by the decode program right after
++// level 0), and the 3D triangles that read them pick and blend two levels by how much the texture is shrunk there (gs.wgsl, GENMIP). The game
++// has no mipmaps of its own, so distant gravel and snow, one texel out of many per pixel, crawled like a dither pattern in motion.
++bool g_genmip = false, g_genmip_trilinear = false;
++constexpr std::uint32_t kMipFlag = 0x80000000u;  // in a setup's decoded word (w[24]): the texture's kept block holds its mip chain after level 0  // PS2_TEXFILTER (0 as the game asks, 1 bilinear for textured triangles), PS2_ANISO (1 off, 2 to 16 reads along the long axis); see TEXFILTER in gs.wgsl
+ bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
+ 
+ std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
+@@ -1124,7 +1129,7 @@ bool rendered(const Range &r) {
+ // block its texels lie in and the numbers of the palette groups it reads. The numbers change in the order of the command stream: an upload or a palette
+ // load when it is queued (emit_all dispatches every queued one before the batch whose decodes are then planned), a draw after its batch, a copy when it
+ // is dispatched. Off with PS2_DECODE_CACHE=0; PS2_DECODE_CACHE_STAT=1 prints what it did every 300 frames.
+-constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
++constexpr std::uint32_t kCachedOrder = 24;  // 16 Mi words (64 MB): room for generated mip chains (PS2_GENMIP), which double a texture's block  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
+ constexpr std::uint32_t kCachedWords = 1u << kCachedOrder;
+ bool g_dec_on = true, g_dec_small = true, g_dec_stat = false;
+ 
+@@ -1324,6 +1329,7 @@ struct Kept {
+     std::uint64_t pal, ident, used, batch;
+     std::uint32_t offset, order;
+     bool live;
++    bool mips = false;  // the block holds the generated mip chain (PS2_GENMIP)
+ };
+ std::vector<Kept> g_kept;
+ std::vector<std::uint32_t> g_kept_free;
+@@ -2583,7 +2589,13 @@ struct Decode {
+     std::uint32_t setup, offset, words;
+ };
+ std::vector<Decode> g_decodes;   // the decodes this batch dispatches
+-std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
++std::vector<Decode> g_assigned;
++std::vector<Decode> g_mipgens;  // generated mip chains this batch dispatches after its decodes: setup, block offset, texels of levels 1 and up
++std::uint32_t mip_words(std::uint32_t tw, std::uint32_t th) {
++    std::uint32_t total = 0;
++    for (std::uint32_t l = 1; tw >= l || th >= l; ++l) total += 1u << ((tw > l ? tw - l : 0u) + (th > l ? th - l : 0u));
++    return total;
++}  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
+ // g_assigned by what makes two setups share a decode (bit 15 of word 0 and the words kKey of plan_decodes), first one kept: the linear search it
+ // replaces compared every setup with every earlier one, about a sixth of the emulation thread in a WRC stage (1000 setups a batch).
+ struct AssignKey {
+@@ -2603,6 +2615,7 @@ std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxe
+ void plan_decodes(std::uint32_t prims) {
+     Batch &b = g_batch;
+     g_decodes.clear();
++    g_mipgens.clear();
+     g_assigned.clear();
+     g_assigned_by_key.clear();
+     g_setup_taps.clear();
+@@ -2704,8 +2717,8 @@ void plan_decodes(std::uint32_t prims) {
+                     ++g_dec_count.found;
+                     found->used = g_serial;
+                     found->batch = g_dec_batch;
+-                    w[24] = found->offset;
+-                    assign(i, found->offset, words);
++                    w[24] = found->offset | (found->mips ? kMipFlag : 0u);
++                    assign(i, w[24], words);
+                     continue;
+                 }
+                 if (!big) continue;
+@@ -2714,7 +2727,8 @@ void plan_decodes(std::uint32_t prims) {
+                     continue;
+                 }
+                 std::uint32_t offset;
+-                if (kept_room(tw + th, offset)) {
++                const bool mips = g_genmip && (tw > 0 || th > 0);  // a chain of levels (each at most 1/4 of the one before) fits in a block of twice the size
++                if (kept_room(tw + th + (mips ? 1u : 0u), offset)) {
+                     std::uint32_t at;
+                     if (!g_kept_free.empty()) {
+                         at = g_kept_free.back();
+@@ -2725,13 +2739,15 @@ void plan_decodes(std::uint32_t prims) {
+                     }
+                     Kept &e = g_kept[at];
+                     std::copy(key, key + 8, e.key);
+-                    e.pal = pal, e.ident = ident, e.used = g_serial, e.batch = g_dec_batch, e.offset = offset, e.order = tw + th, e.live = true;
++                    e.pal = pal, e.ident = ident, e.used = g_serial, e.batch = g_dec_batch, e.offset = offset, e.order = tw + th + (mips ? 1u : 0u), e.live = true;
++                    e.mips = mips;
+                     g_kept_index.emplace(kept_hash(key, pal, ident), at);
+                     ++g_dec_count.decoded;
+                     g_dec_count.decoded_words += words;
+-                    w[24] = offset;
++                    w[24] = offset | (mips ? kMipFlag : 0u);
+                     g_decodes.push_back({i, offset, words});
+-                    assign(i, offset, words);
++                    if (mips) g_mipgens.push_back({i, offset, mip_words(tw, th)});
++                    assign(i, w[24], words);
+                     continue;
+                 }
+                 ++g_dec_count.refused;
+@@ -3011,7 +3027,9 @@ void flush_batch() {
+     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
+     // The mipmap table only when a setup of the batch has one (the draw program then reads it for every setup; prm 9 is ~0 otherwise)
+     const std::uint32_t mip_offset = b.any_mip && b.mips.size() / kMipWords == b.setups.size() / kSetupWords ? arena_append(b.mips.data(), b.mips.size() * 4) : 0xFFFFFFFFu;
+-    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
++    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words, 0u}));
++    // the generated mip levels after every level 0 is written (the decode program's second mode reads level 0 from the decoded buffer)
++    for (const Decode &d : g_mipgens) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words, 1u}));
+     std::uint32_t tile_offset = 0;
+     tiles::Lists lists;
+     if (!job) {
+@@ -5115,6 +5133,9 @@ bool init(Mode m) {
+         const std::string v = tf;
+         g_texfilter = (v == "bilinear" || v == "1" || v == "force-bilinear") ? 1u : 0u;
+     }
++    g_genmip = os::env("PS2_GENMIP") == "1" || os::env("PS2_GENMIP") == "2";
++    g_genmip_trilinear = os::env("PS2_GENMIP") == "2";
++    if (g_genmip) std::fprintf(stderr, "[gpu] generated mipmaps for decoded textures (PS2_GENMIP)\n");
+     if (const char *an = std::getenv("PS2_ANISO")) g_aniso = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(an)), 1u, 16u);
+     if (g_texfilter || g_aniso > 1) std::fprintf(stderr, "[gpu] texture filtering: %s, anisotropy %ux\n", g_texfilter ? "bilinear forced" : "as the game asks", g_aniso);
+ #ifdef _WIN32
+@@ -5303,6 +5324,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+     const bool has_sharp = shader_text.empty() || shader_text.find("override SHARP") != std::string::npos;
+     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
+     const bool has_texfilter = shader_text.empty() || shader_text.find("override TEXFILTER") != std::string::npos;
++    const bool has_genmip = shader_text.empty() || shader_text.find("override GENMIP") != std::string::npos;
+     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
+     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
+     const bool has_decode_tiles = shader_text.empty() || shader_text.find("override DECODE_TILES") != std::string::npos;
+@@ -5331,7 +5353,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         cd.compute.module = module;
+         cd.compute.entryPoint = view(kEntryPoints[entry]);
+         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
+-        WGPUConstantEntry constants[14];
++        WGPUConstantEntry constants[16];
+         std::size_t count = 0;
+         const auto set = [&](bool declared, const char *key, double value) {
+             if (!declared) return;
+@@ -5348,6 +5370,8 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         set(has_edges, "EDGE_CLAMP", edges ? 1.0 : 0.0);
+         set(has_texfilter, "TEXFILTER", static_cast<double>(texfilter));
+         set(has_texfilter, "ANISO", static_cast<double>(aniso));
++        set(has_genmip, "GENMIP", g_genmip ? 1.0 : 0.0);
++        set(has_genmip, "GENMIP_TRILINEAR", g_genmip_trilinear ? 1.0 : 0.0);
+         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
+         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
+         set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index a42d049..cde09a7 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -881,6 +881,11 @@ var<private> sharp_sprite: bool = false;
+ // texture (and so filters bilinearly too). Only textured triangles of 3D scenes that read a texture the game uploaded: sprites and 2D art, pictures
+ // the GS drew itself (the frame buffer read back, upscaled_source) and the car-shadow projection keep the filter the game chose.
+ override TEXFILTER: u32 = 0u;
++// Generated mipmaps (PS2_GENMIP, gpu.cpp): a decoded texture whose word carries bit 31 has its levels 1, 2, ... after level 0 in its block
++// (each half the size of the one before, at least 1 texel; built by `decode` with prm(3) = 1), and triangles pick two of them by the
++// texture's footprint and blend them (sample_genmip).
++override GENMIP: bool = false;
++override GENMIP_TRILINEAR: bool = false;  // PS2_GENMIP=2: blend the two nearest levels (smoother, one more bilinear read)
+ override ANISO: u32 = 1u;
+ var<private> tri_draw: bool = false;
+ var<private> aniso_on: bool = false;
+@@ -993,6 +998,42 @@ fn sample(s: Setup, uin: f32, vin: f32, subsample: u32) -> u32 {
+ // road or a floor seen at a slant is stretched. One bilinear read there blurs the long side (or, with no mipmaps, aliases it), so up to ANISO
+ // reads are spread along it, each covering about one texel, and averaged. A pixel that covers one texel or less takes the plain read, as does one
+ // whose footprint cannot be worked out. (The footprint across, the short side, is not widened: the game has no mipmaps to take it from.)
++// Level l of a generated mip chain as a setup of its own (repeat and clamp only: callers check the wrap modes).
++fn genmip_level(s: Setup, l: u32) -> Setup {
++    var t = s;
++    var at = s.dec & 0x0FFFFFFFu;
++    var tw = s.tw;
++    var th = s.th;
++    for (var i = 0u; i < l; i = i + 1u) {
++        at = at + (1u << (tw + th));
++        tw = select(0u, tw - 1u, tw > 0u);
++        th = select(0u, th - 1u, th > 0u);
++    }
++    t.tw = tw;
++    t.th = th;
++    t.dec = at;
++    t.flags = t.flags | F_BILINEAR;
++    return t;
++}
++
++// Trilinear read of a generated chain at level of detail `lod` (above 0): u, v are level 0 texels.
++fn sample_genmip(s: Setup, u: f32, v: f32, k: u32, lod: f32) -> u32 {
++    let top = f32(max(s.tw, s.th));
++    let d = min(lod, top);
++    // without GENMIP_TRILINEAR the nearest level alone (one bilinear read, as without mipmaps; trilinear's second read cost 3.3 ms a frame in a
++    // WRC Sweden stage at 1x)
++    let l0 = select(u32(floor(d)), u32(floor(d + 0.5)), !GENMIP_TRILINEAR);
++    let f = d - floor(d);
++    let a = genmip_level(s, l0);
++    let ca = sample(a, u / f32(1u << (s.tw - a.tw)), v / f32(1u << (s.th - a.th)), k);
++    if (!GENMIP_TRILINEAR || f <= 0.0 || l0 >= u32(top)) {
++        return ca;
++    }
++    let b = genmip_level(s, l0 + 1u);
++    let cb = sample(b, u / f32(1u << (s.tw - b.tw)), v / f32(1u << (s.th - b.th)), k);
++    return blend_levels(ca, cb, f);
++}
++
+ fn sample_aniso(s: Setup, u: f32, v: f32, k: u32) -> u32 {
+     let lx = length(grad_x);
+     let ly = length(grad_y);
+@@ -1311,7 +1352,21 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+         // under the extra reads (a different read count from one pixel to the next shows as a dither pattern).
+         let additive = has(s, F_ABE) && mode(s, 12u, 8u) == 0x48u;
+         let can_filter = tri_draw && !upscaled_source && s.tbp != s.fbp && s.mip == 0u && !shadow_projection && !additive;
+-        let use_aniso = can_filter && aniso_on;
++        let use_aniso = can_filter && aniso_on && ANISO > 1u;
++        // generated mipmaps: a decoded texture with its chain (bit 31), no mip levels of the game's own, repeat or clamp in both directions
++        let genmip = GENMIP && can_filter && aniso_on && s.mip == 0u && s.dec != 0xFFFFFFFFu && (s.dec & 0x80000000u) != 0u &&
++            ((s.dec >> 28u) & 7u) == 0u && mode(s, 24u, 2u) < 2u && mode(s, 26u, 2u) < 2u;
++        var genmip_lod = 0.0;
++        if (genmip) {
++            let gx = length(grad_x);
++            let gy = length(grad_y);
++            // with anisotropic reads the long side is covered by the reads, so the level follows the short side (at most ANISO times finer)
++            var rho = max(gx, gy);
++            if (ANISO > 1u) {
++                rho = max(rho / f32(ANISO), min(gx, gy));
++            }
++            genmip_lod = log2(max(rho, 0.000001));
++        }
+         if (can_filter && (TEXFILTER != 0u || ANISO > 1u)) {
+             base.flags = base.flags | F_BILINEAR;
+         }
+@@ -1342,7 +1397,11 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+                 }
+             }
+             var c = 0u;
+-            if (use_aniso && n == 0u) {
++            if (genmip && genmip_lod > 0.0 && n == 0u) {
++                var g = base;
++                g.flags = g.flags | F_BILINEAR;
++                c = sample_genmip(g, lu, lv, k, genmip_lod);
++            } else if (use_aniso && n == 0u) {
+                 c = sample_aniso(l, lu, lv, k);
+             } else {
+                 c = sample(l, lu, lv, k);
+@@ -1652,7 +1711,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
+             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, tz);
+             tri_draw = true;
+-            if (ANISO > 1u && has(s, F_TME)) {
++            if ((ANISO > 1u || GENMIP) && has(s, F_TME)) {
+                 // the texture position one output pixel (1 / SCALE of a console pixel) over in x and in y, against the same formula at the sample
+                 // (tri_uv's arithmetic on the vertex values this case already holds: the two extra tri_uv calls read all three vertices again
+                 // for every pixel and cost more than the reads along the footprint)
+@@ -1807,6 +1866,53 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+     plot(s, x, y, k, at);
+ }
+ 
++// Texel i of the generated levels (1 and up, in order after level 0 at `base`): the average of its block of level 0, from up to 4 x 4 taps
++// spread over the block, each the mean of a 2 x 2 patch when the block is 8 texels or more across (exact for levels 1 and 2).
++fn mip_texel(s: Setup, base: u32, index: u32) {
++    var i = index;
++    var at = base + (1u << (s.tw + s.th));
++    var l = 1u;
++    var twl = 0u;
++    var thl = 0u;
++    loop {
++        twl = select(0u, s.tw - l, s.tw > l);
++        thl = select(0u, s.th - l, s.th > l);
++        let n = 1u << (twl + thl);
++        if (i < n) {
++            break;
++        }
++        i = i - n;
++        at = at + n;
++        l = l + 1u;
++    }
++    let x = i & ((1u << twl) - 1u);
++    let y = i >> twl;
++    let bx = 1u << (s.tw - twl);
++    let by = 1u << (s.th - thl);
++    let gx = 1u;  // one tap per block (a 2 x 2 patch at its centre): building the chain again for every decode (WRC replaces about 20
++    let gy = 1u;  // cached textures a frame) cost too much with 4 x 4 taps
++    let sx = bx / gx;
++    let sy = by / gy;
++    let patch_x = select(1u, 2u, sx >= 2u);
++    let patch_y = select(1u, 2u, sy >= 2u);
++    var acc = vec4<f32>(0.0);
++    var count = 0.0;
++    for (var ty = 0u; ty < gy; ty = ty + 1u) {
++        for (var tx = 0u; tx < gx; tx = tx + 1u) {
++            let px = x * bx + tx * sx + sx / 2u - (patch_x - 1u);
++            let py = y * by + ty * sy + sy / 2u - (patch_y - 1u);
++            for (var dy = 0u; dy < patch_y; dy = dy + 1u) {
++                for (var dx = 0u; dx < patch_x; dx = dx + 1u) {
++                    acc = acc + unpack4(decoded[base + ((py + dy) << s.tw) + px + dx]);
++                    count = count + 1.0;
++                }
++            }
++        }
++    }
++    let o = vec4<u32>(clamp(floor(acc / count + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
++    decoded[at + i] = o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
++}
++
+ @compute @workgroup_size(64)
+ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
+     let i = gid.x + gid.y * 64u * 1024u;
+@@ -1814,6 +1920,10 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
+         return;
+     }
+     let s = load_setup(prm(0u));
++    if (prm(3u) == 1u) {
++        mip_texel(s, prm(1u), i);
++        return;
++    }
+     var x = i & ((1u << s.tw) - 1u);
+     var y = i >> s.tw;
+     var out = i;

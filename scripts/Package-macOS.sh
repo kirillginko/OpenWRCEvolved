@@ -44,10 +44,34 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns -o "$contents/Resources/wrc-recomp.icns" "$iconset"
 
-# The settings window, next to the app it starts.
+# The settings window, next to the app it starts: a SwiftUI app (radio buttons for every option), for Apple silicon and Intel, macOS 13 and up.
 launcher="$root_dir/WRC Launcher.app"
-osacompile -o "$launcher" "$root/scripts/WrcLauncher.applescript"
-cp "$contents/Resources/wrc-recomp.icns" "$launcher/Contents/Resources/applet.icns"
+mkdir -p -- "$launcher/Contents/MacOS" "$launcher/Contents/Resources"
+launcher_build=$(mktemp -d)
+for arch in arm64 x86_64; do
+    xcrun swiftc -O -parse-as-library -target "$arch-apple-macos13.0" -o "$launcher_build/$arch" "$root/scripts/WrcLauncher.swift"
+done
+lipo -create -output "$launcher/Contents/MacOS/WRC Launcher" "$launcher_build/arm64" "$launcher_build/x86_64"
+rm -rf -- "$launcher_build"
+cp "$contents/Resources/wrc-recomp.icns" "$launcher/Contents/Resources/wrc-launcher.icns"
+cat >"$launcher/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>WRC Launcher</string>
+    <key>CFBundleExecutable</key><string>WRC Launcher</string>
+    <key>CFBundleIconFile</key><string>wrc-launcher</string>
+    <key>CFBundleIdentifier</key><string>io.github.pipeknight.wrc-launcher.app</string>
+    <key>CFBundleName</key><string>WRC Launcher</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
 codesign --force --sign - "$launcher" >/dev/null 2>&1 || true
 
 cat >"$contents/Info.plist" <<PLIST
