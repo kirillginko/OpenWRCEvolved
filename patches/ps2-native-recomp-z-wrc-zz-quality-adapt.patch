@@ -1,0 +1,468 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index b992294..bd9a4c4 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1639,12 +1639,93 @@ double resident_mb() {
+ #endif
+ }
+ 
++// Adaptive quality: the anisotropic reads and generated mipmaps cost GPU time per pixel, and the heaviest WRC scenes (the end of Sweden SS1)
++// have none to spare at 60 Hz. While refreshes miss their budget the extra work is paused (ps2::set_quality_drop). It comes back only when
++// the GPU time of the paused refreshes, times what the extra work was seen to add (the ratio of the GPU time just before and just after the
++// pause), fits the budget with a margin for two seconds: trying again on a timer (every 10 to 20 s) switched the road's look twice in a second
++// whenever the scene was still heavy, which showed as texture pop. A pause right after a return lowers the margin and doubles the shortest
++// pause (4 s up to 60 s). Without GPU timestamps it tries again on that timer. PS2_ADAPTIVE_QUALITY=0 keeps the full quality whatever the speed.
++void adapt_quality(double dt) {
++    static const bool wanted = [] {
++        const char *a = std::getenv("PS2_ANISO"), *m = std::getenv("PS2_GENMIP"), *off = std::getenv("PS2_ADAPTIVE_QUALITY");
++        return !(off && *off == '0') && ((a && std::atoi(a) > 1) || (m && *m != '0'));
++    }();
++    if (!wanted || dt <= 0) return;
++    static int over = 0;
++    static double average = 0.0, gpu_full = 0.0, gpu_paused = 0.0, ratio = 1.3, margin = 0.85, min_pause = 4.0;
++    static double dropped_for = 0.0, fit_for = 0.0, since_try = 1e9, last_busy = -1.0;
++    static bool learned = false, settled = false;
++    const double busy = ps2::gpu_recent_busy_ms();
++    const double gpu = last_busy >= 0.0 ? std::max(busy - last_busy, 0.0) : 0.0;  // GPU time of this refresh (estimated from the recent passes)
++    last_busy = busy;
++    const bool timed = busy > 0.0;
++    const double budget = 1000.0 / (ps2::g_options.pal ? 50 : 60);
++    const bool counted = dt < 250.0;  // loading stalls of a quarter second and more do not count
++    const bool slow = dt > budget * 1.25 && counted;  // a missed refresh
++    const double step = dt / 1000.0;
++    if (!ps2::quality_drop()) {
++        since_try += step;
++        over = slow ? over + 2 : std::max(over - 1, 0);
++        // the refresh time averaged over about half a second: a steady shortfall (say 50 fps, one refresh in six missed) never piles up
++        // `over`, but it is just as slow
++        if (average <= 0.0) average = budget;
++        average += (std::min(dt, 100.0) - average) / 30.0;
++        if (gpu > 0.0 && counted) gpu_full = gpu_full > 0.0 ? gpu_full + (std::min(gpu, 100.0) - gpu_full) / 15.0 : gpu;
++        // ... and only when the GPU is what is slow: a hitch of the emulation (a stage start, a load, code being made) missed refreshes with
++        // the GPU at about 1 ms of 16.7, the pause could not help, and it switched Mexico's asphalt off and on for nothing
++        const bool gpu_bound = !timed || gpu_full >= budget * 0.6;
++        if (gpu_bound && (over >= 6 || (since_try > 1.0 && average > budget * 1.05))) {  // three missed refreshes close together, or under ~57 fps on average
++            ps2::set_quality_drop(true);
++            // slow again within half a minute of coming back: the stretch alternates light and heavy scenes, and each return switched the
++            // road's look twice; the pause holds then for two minutes or until the next loading stall (settled)
++            settled = since_try < 30.0;
++            if (since_try < 10.0) {  // ask for more room and wait longer next time
++                margin = std::max(margin - 0.05, 0.6);
++                min_pause = std::min(min_pause * 2.0, 60.0);
++            } else if (since_try > 60.0) {
++                margin = 0.85;
++                min_pause = 4.0;
++            }
++            dropped_for = fit_for = gpu_paused = 0.0;
++            learned = false;
++            over = 0;
++            average = budget;
++            std::fprintf(stderr, "[video] adaptive quality: anisotropic reads and mipmaps paused%s (refreshes missed their budget; GPU %.1f ms a refresh)\n",
++                         settled ? " for two minutes or until the next loading" : "", gpu_full);
++        }
++    } else {
++        dropped_for += step;
++        if (settled && !counted && dt >= 250.0) settled = false;  // a loading stall (a new stage or a menu): the next scene decides again
++        if (settled && dropped_for >= 120.0) settled = false;
++        if (gpu > 0.0 && counted && dropped_for > 0.3) gpu_paused = gpu_paused > 0.0 ? gpu_paused + (std::min(gpu, 100.0) - gpu_paused) / 15.0 : gpu;
++        if (!learned && dropped_for >= 1.0 && gpu_paused > 0.0 && gpu_full > 0.0) {
++            // what the extra work added in this scene, within what it was measured to cost (1.1 to 1.2 times the GPU time in Sweden): the
++            // estimate from the passes before the pause overstates it when refreshes were missed
++            ratio = std::clamp(gpu_full / gpu_paused, 1.05, 1.35);
++            learned = true;
++        }
++        const bool fits = timed ? learned && gpu_paused * ratio < budget * margin : dropped_for >= std::max(min_pause, 10.0);
++        fit_for = fits ? fit_for + step : 0.0;
++        if (!settled && dropped_for >= min_pause && fit_for >= (timed ? 2.0 : 0.0)) {
++            ps2::set_quality_drop(false);
++            since_try = 0.0;
++            gpu_full = gpu_paused * ratio;
++            std::fprintf(stderr, "[video] adaptive quality: full texture quality again after %.0f s (GPU %.1f ms a refresh, x%.2f with it)\n", dropped_for, gpu_paused, ratio);
++        }
++    }
++}
++
+ void show_speed() {
+     static std::uint64_t start = 0, frames = 0;
+     static double cpu_start = 0.0, gpu_start = 0.0;
+     const std::uint64_t now = SDL_GetPerformanceCounter();
+     const int cur_scale = static_cast<int>(ps2::video_scale());
+     static std::uint64_t previous = 0;
++    {
++        static std::uint64_t last = 0;
++        if (last && !g_menu.is_open()) adapt_quality((now - last) * 1000.0 / SDL_GetPerformanceFrequency());
++        last = now;
++    }
+     // SDL can present pictures rendered by the same scaled GPU backend.
+     if (g_auto_scale.enabled && cur_scale == 2 &&
+         (g_gpu_present || ps2::os::env("PS2_SDL_RENDERER") == "1")) {
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 8febcb1..a55a4c0 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -168,6 +168,7 @@ bool parse_press(const std::string &spec, Press &press);
+ bool parse_axis(const std::string &spec, AxisPress &press);
+ bool load_patches(const std::string &path);
+ double gpu_busy_ms();
++double gpu_recent_busy_ms();  // GPU time of the latest passes summed (adaptive quality: its growth per refresh is the GPU time of a refresh)
+ void browser_yield();
+ std::uint64_t frames_run();
+ std::uint64_t primitives_drawn();
+diff --git a/runtime/include/ps2/video.hpp b/runtime/include/ps2/video.hpp
+index fb0ef0d..42e7e93 100644
+--- a/runtime/include/ps2/video.hpp
++++ b/runtime/include/ps2/video.hpp
+@@ -34,4 +34,8 @@ void set_video_options(std::uint32_t options);
+ std::uint32_t video_options();
+ void set_video_scale(std::uint32_t scale);
+ std::uint32_t video_scale();
++// Adaptive quality (window.cpp, show_speed): true while the extra texture work of PS2_ANISO and PS2_GENMIP is paused because refreshes
++// missed their budget. The draw program reads it per batch (gpu.cpp, raster parameter 10), so it changes with no new programs.
++void set_quality_drop(bool drop);
++bool quality_drop();
+ }
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 11bb532..bdc7e7f 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -132,6 +132,8 @@ WGPUQuerySet g_queries = nullptr;
+ WGPUBuffer g_query_resolve = nullptr, g_query_read = nullptr;
+ bool g_query_pending = false, g_query_ready = false;
+ std::uint64_t g_measured_ns = 0, g_measured = 0, g_total_passes = 0;
++double g_recent_pass_ns = 0.0;                         // running average of the latest measured passes (submit thread)
++std::atomic<std::uint64_t> g_recent_busy_ns{0};        // sum over the passes of g_recent_pass_ns at their submit (recent_busy_ms)
+ WGPUDevice g_device = nullptr;
+ WGPUQueue g_queue = nullptr;
+ #ifdef _WIN32
+@@ -164,6 +166,9 @@ WGPUComputePipeline g_raster_mip = nullptr;
+ // The draw program for batches whose tile lists are kept per strip (PS2_GPU_STRIPS, STRIPS in gs.wgsl), plain and with mipmap levels (built with
+ // g_raster_mip); nullptr without strips.
+ WGPUComputePipeline g_raster_strips = nullptr, g_raster_strips_mip = nullptr;
++// Adaptive quality: the draw program without the anisotropic reads and generated mipmaps (ANISO 1, GENMIP off), for the batches drawn while
++// they are paused (ps2::quality_drop). Built only when either is on: the code for them, even unused, made the draw program slower.
++WGPUComputePipeline g_raster_plain = nullptr, g_raster_strips_plain = nullptr;
+ WGPUComputePipeline g_raster_native32[2] = {};
+ WGPUComputePipeline g_raster_native_tri[2] = {};
+ std::thread *g_raster_mip_thread = nullptr;  // never destroyed: a running thread's destructor at exit would end the program
+@@ -178,6 +183,7 @@ struct Command {
+     bool strips = false;  // kRaster only: the batch's tile lists are kept per strip (g_raster_strips)
+     bool native32 = false;  // native scale, 32-bit color and depth, no scan mask
+     bool native_tri = false;
++    bool plain = false;  // kRaster only: drawn while adaptive quality has paused the extra texture work (g_raster_plain)
+ };
+ 
+ // The program a draw command runs. A batch with a mipmap table runs the HAS_MIP program, and waits here, once, until it is built.
+@@ -185,6 +191,7 @@ WGPUComputePipeline pipeline_of(const Command &c) {
+     if (c.pipeline != kRaster) return g_pipelines[c.pipeline];
+     if (c.native_tri) return g_raster_native_tri[c.strips];
+     if (c.native32) return g_raster_native32[c.strips];
++    if (!c.mip && c.plain && (c.strips ? g_raster_strips_plain : g_raster_plain)) return c.strips ? g_raster_strips_plain : g_raster_plain;
+     if (!c.mip) return c.strips ? g_raster_strips : g_pipelines[kRaster];
+     if (!g_raster_mip_ready.load(std::memory_order_acquire)) {
+         std::lock_guard<std::mutex> lock(g_raster_mip_lock);
+@@ -2709,9 +2716,15 @@ void plan_decodes(std::uint32_t prims) {
+                 const std::uint64_t pal = palette_id(w);
+                 const auto [first, last] = g_kept_index.equal_range(kept_hash(key, pal, ident));
+                 Kept *found = nullptr;
++                std::uint32_t found_at = 0;
+                 for (auto it = first; it != last && !found; ++it) {
+                     Kept &e = g_kept[it->second];
+-                    if (e.pal == pal && e.ident == ident && std::equal(key, key + 8, e.key)) found = &e;
++                    if (e.pal == pal && e.ident == ident && std::equal(key, key + 8, e.key)) found = &e, found_at = it->second;
++                }
++                // Decoded while adaptive quality had paused the mipmaps (no chain): at full quality it is decoded again once, with its chain.
++                if (found && g_genmip && !found->mips && !ps2::quality_drop() && (big || tw + th <= 16) && (tw > 0 || th > 0) && !g_bench.capturing) {
++                    kept_drop(found_at);
++                    found = nullptr;
+                 }
+                 if (found) {
+                     ++g_dec_count.found;
+@@ -2721,13 +2734,21 @@ void plan_decodes(std::uint32_t prims) {
+                     assign(i, w[24], words);
+                     continue;
+                 }
+-                if (!big) continue;
+-                if (!worth()) {
++                // With generated mipmaps a texture that is read in place has no chain: a stretch of road far ahead (few pixels, or a
++                // batch of few shapes) shimmered unfiltered, then turned smooth once a nearer batch decoded it (texture pop on WRC's
++                // asphalt). Textures up to 256 x 256 that a chain is made for are decoded whatever their coverage (once: they are kept).
++                // PS2_GENMIP_DECODE_ALL=0: as before, by coverage
++                static const bool decode_all = os::env("PS2_GENMIP_DECODE_ALL") != "0";
++                const bool for_mips = decode_all && g_genmip && (tw > 0 || th > 0) && tw + th <= 16 && !ps2::quality_drop();
++                if (!big && !for_mips) continue;
++                if (!for_mips && !worth()) {
+                     ++g_dec_count.in_place;
+                     continue;
+                 }
+                 std::uint32_t offset;
+-                const bool mips = g_genmip && (tw > 0 || th > 0);  // a chain of levels (each at most 1/4 of the one before) fits in a block of twice the size
++                // (no chain while adaptive quality has paused the mipmaps: building them for every texture the cache takes in cost the
++                // heaviest scenes about 4 % of their speed)
++                const bool mips = g_genmip && (tw > 0 || th > 0) && !ps2::quality_drop();  // a chain of levels (each at most 1/4 of the one before) fits in a block of twice the size
+                 if (kept_room(tw + th + (mips ? 1u : 0u), offset)) {
+                     std::uint32_t at;
+                     if (!g_kept_free.empty()) {
+@@ -3040,7 +3061,10 @@ void flush_batch() {
+     const std::uint32_t list_offset = tile_offset + lists.table;
+     std::uint32_t snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run;
+     const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run);
+-    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset});
++    // parameter 10: which extra texture work the batch may do (bit 0 anisotropic reads, bit 1 generated mipmaps); none while adaptive quality has
++    // paused it (ps2::quality_drop)
++    const std::uint32_t quality = ps2::quality_drop() ? 0u : 3u;
++    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset, quality});
+     note_raster(prims, lists.tiles, lists.total, snapshot);
+     if (stat::g_on) {
+         stat::batch(prims, kWhyName[g_why]);
+@@ -3068,7 +3092,7 @@ void flush_batch() {
+     }
+     // Mixed batches and small batches use the general native-scale program.
+     const bool native_tri = native32 && g_raster_native_tri[0] && b.only_triangles && prims >= 64;
+-    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split, native32, native_tri});
++    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split, native32, native_tri, quality == 0u});
+     g_shape_params.push_back(param);
+     if (job) {  // the helper has the records; the slots wait for its numbers
+         job->param = param;
+@@ -3825,6 +3849,8 @@ void submit(WGPUTextureView present_view = nullptr) {
+             if (t[1] > t[0]) {
+                 g_measured_ns += t[1] - t[0];
+                 ++g_measured;
++                const double sample = static_cast<double>(t[1] - t[0]);
++                g_recent_pass_ns = g_recent_pass_ns > 0.0 ? g_recent_pass_ns + (sample - g_recent_pass_ns) * 0.25 : sample;
+             }
+         }
+         wgpuBufferUnmap(g_query_read);
+@@ -3855,6 +3881,7 @@ void submit(WGPUTextureView present_view = nullptr) {
+     bool current_mip = false, current_strips = false;  // a batch kept per strip runs another program (g_raster_strips)
+     ++g_submits;
+     ++g_total_passes;
++    g_recent_busy_ns.fetch_add(static_cast<std::uint64_t>(g_recent_pass_ns), std::memory_order_relaxed);
+     static const unsigned skip = [] {  // PS2_GPU_SKIP=raster,snapshot: leave these kinds of work out (the picture is wrong; only to see what they cost)
+         unsigned mask = 0;
+         const std::string list = os::env("PS2_GPU_SKIP");
+@@ -5347,7 +5374,7 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+     const bool edges = g_scale_edges;
+     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
+     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
+-    auto make_pipeline = [=](int entry, bool mip, bool strips = false, bool native32 = false, bool native_tri = false) {
++    auto make_pipeline = [=](int entry, bool mip, bool strips = false, bool native32 = false, bool native_tri = false, bool plain = false) {
+         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+         cd.layout = g_pipeline_layout;
+         cd.compute.module = module;
+@@ -5369,8 +5396,8 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+         set(has_sharp, "SHARP", static_cast<double>(sharp));
+         set(has_edges, "EDGE_CLAMP", edges ? 1.0 : 0.0);
+         set(has_texfilter, "TEXFILTER", static_cast<double>(texfilter));
+-        set(has_texfilter, "ANISO", static_cast<double>(aniso));
+-        set(has_genmip, "GENMIP", g_genmip ? 1.0 : 0.0);
++        set(has_texfilter, "ANISO", plain ? 1.0 : static_cast<double>(aniso));
++        set(has_genmip, "GENMIP", g_genmip && !plain ? 1.0 : 0.0);
+         set(has_genmip, "GENMIP_TRILINEAR", g_genmip_trilinear ? 1.0 : 0.0);
+         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
+         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
+@@ -5400,6 +5427,9 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+     if (g_raster_mip) wgpuComputePipelineRelease(g_raster_mip);
+     if (g_raster_strips) wgpuComputePipelineRelease(g_raster_strips);
+     if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
++    if (g_raster_plain) wgpuComputePipelineRelease(g_raster_plain);
++    if (g_raster_strips_plain) wgpuComputePipelineRelease(g_raster_strips_plain);
++    g_raster_plain = g_raster_strips_plain = nullptr;
+     for (int i = 0; i < kPipelines; ++i) {
+         if (g_pipelines[i]) wgpuComputePipelineRelease(g_pipelines[i]);
+         g_pipelines[i] = nullptr;
+@@ -5434,6 +5464,10 @@ static bool compile_pipelines(std::uint32_t requested_scale) {
+             if (!g_pipelines[i]) return false;
+         }
+         if (strips && !(g_raster_strips = make_pipeline(kRaster, false, true))) return false;
++        if (aniso > 1 || g_genmip) {
++            g_raster_plain = make_pipeline(kRaster, false, false, false, false, true);
++            if (strips) g_raster_strips_plain = make_pipeline(kRaster, false, true, false, false, true);
++        }
+         return true;
+     };
+     bool base_ok = false;
+@@ -6935,6 +6969,8 @@ bool present_again() {
+     return true;
+ }
+ 
++double recent_busy_ms() { return static_cast<double>(g_recent_busy_ns.load(std::memory_order_relaxed)) / 1e6; }
++
+ double busy_ms() {
+     if (!g_measured) return 0.0;
+     return static_cast<double>(g_measured_ns) / static_cast<double>(g_measured) * static_cast<double>(g_total_passes) / 1e6;
+diff --git a/runtime/src/gs/gpu/gpu.hpp b/runtime/src/gs/gpu/gpu.hpp
+index 336b5b7..3ab2649 100644
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -57,6 +57,9 @@ bool present(const DisplaySource &src);
+ std::uint32_t scale();
+ void set_scale(std::uint32_t s);
+ double busy_ms();
++// GPU time of the recent passes, summed per pass from a running average of the measured ones: grows with the work drawn now, unlike busy_ms
++// (an average over the whole run). Adaptive quality (window.cpp) reads it once per refresh.
++double recent_busy_ms();
+ void stats();
+ 
+ }
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index cde09a7..de171ae 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -888,9 +888,11 @@ override GENMIP: bool = false;
+ override GENMIP_TRILINEAR: bool = false;  // PS2_GENMIP=2: blend the two nearest levels (smoother, one more bilinear read)
+ override ANISO: u32 = 1u;
+ var<private> tri_draw: bool = false;
++var<private> full_quality: bool = true;  // raster parameter 10: the texture footprint (anisotropic reads, generated mipmaps) may be worked out
+ var<private> aniso_on: bool = false;
+ var<private> grad_x: vec2<f32> = vec2<f32>(0.0);  // (du, dv) in texels for one step of an output pixel in x and in y
+ var<private> grad_y: vec2<f32> = vec2<f32>(0.0);
++var<private> mip_rho2: f32 = 0.0;  // mipmaps without anisotropic reads: the squared texel step of the longer side, all that is kept of the slope
+ var<private> upscaled_source: bool = false;
+ 
+ fn sharpen(f: f32) -> f32 {
+@@ -1350,7 +1352,8 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+         let shadow_projection = has(s, F_ABE) && mode(s, 12u, 8u) == 0x46u;
+         // Additive shapes (Cs * As + Cd: headlights, lamps, glows) keep the game's filter too: their small bright textures speckled
+         // under the extra reads (a different read count from one pixel to the next shows as a dither pattern).
+-        let additive = has(s, F_ABE) && mode(s, 12u, 8u) == 0x48u;
++        // (C = As or FIX: 0x48 and 0x68, the fixed-alpha form lights the headlight beams and glows)
++        let additive = has(s, F_ABE) && (mode(s, 12u, 8u) & 0xCFu) == 0x48u;
+         let can_filter = tri_draw && !upscaled_source && s.tbp != s.fbp && s.mip == 0u && !shadow_projection && !additive;
+         let use_aniso = can_filter && aniso_on && ANISO > 1u;
+         // generated mipmaps: a decoded texture with its chain (bit 31), no mip levels of the game's own, repeat or clamp in both directions
+@@ -1358,6 +1361,9 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+             ((s.dec >> 28u) & 7u) == 0u && mode(s, 24u, 2u) < 2u && mode(s, 26u, 2u) < 2u;
+         var genmip_lod = 0.0;
+         if (genmip) {
++            if (ANISO <= 1u) {
++                genmip_lod = 0.5 * log2(max(mip_rho2, 0.000000000001));
++            } else {
+             let gx = length(grad_x);
+             let gy = length(grad_y);
+             // with anisotropic reads the long side is covered by the reads, so the level follows the short side (at most ANISO times finer)
+@@ -1366,6 +1372,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+                 rho = max(rho / f32(ANISO), min(gx, gy));
+             }
+             genmip_lod = log2(max(rho, 0.000001));
++            }
+         }
+         if (can_filter && (TEXFILTER != 0u || ANISO > 1u)) {
+             base.flags = base.flags | F_BILINEAR;
+@@ -1711,20 +1718,42 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
+             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, tz);
+             tri_draw = true;
+-            if ((ANISO > 1u || GENMIP) && has(s, F_TME)) {
++            if ((ANISO > 1u || GENMIP) && full_quality && has(s, F_TME)) {
+                 // the texture position one output pixel (1 / SCALE of a console pixel) over in x and in y, against the same formula at the sample
+                 // (tri_uv's arithmetic on the vertex values this case already holds: the two extra tri_uv calls read all three vertices again
+                 // for every pixel and cost more than the reads along the footprint)
+-                let px_step = 1.0 / f32(SCALE);
+-                let ax = qx + px_step;
+-                let by = qy + px_step;
+-                let w0x = cross2(x1 - ax, y2 - qy, x2 - ax, y1 - qy) * inv;
+-                let w1x = cross2(x2 - ax, y0 - qy, x0 - ax, y2 - qy) * inv;
+-                let w0y = cross2(x1 - qx, y2 - by, x2 - qx, y1 - by) * inv;
+-                let w1y = cross2(x2 - qx, y0 - by, x0 - qx, y2 - by) * inv;
+-                let c0 = uv_of(s, weighted4(t0, t1, t2, w0, w1, w2));
+-                grad_x = uv_of(s, weighted4(t0, t1, t2, w0x, w1x, 1.0 - w0x - w1x)) - c0;
+-                grad_y = uv_of(s, weighted4(t0, t1, t2, w0y, w1y, 1.0 - w0y - w1y)) - c0;
++                // The slope of the texture position over one output pixel (1 / SCALE of a console pixel), worked out exactly at the
++                // sample from the triangle's constant steps of s, t, q: (ds - u dq) / q per step. The texture position at two more points
++                // (four cross products, two more interpolations and divisions) cost the mipmapped draw about 4 % of a frame in the
++                // heaviest WRC scenes.
++                let step = inv / f32(SCALE);
++                let d0x = (y1 - y2) * step;
++                let d1x = (y2 - y0) * step;
++                let d0y = (x2 - x1) * step;
++                let d1y = (x0 - x2) * step;
++                let e0 = t0.xyz - t2.xyz;
++                let e1 = t1.xyz - t2.xyz;
++                let tx = e0 * d0x + e1 * d1x;
++                let ty = e0 * d0y + e1 * d1y;
++                var gxv = tx.xy / 16.0;
++                var gyv = ty.xy / 16.0;
++                if (!has(s, F_FST)) {
++                    var tq = t.z;
++                    if (tq == 0.0) {
++                        tq = 1.0;
++                    }
++                    let rq = 1.0 / tq;
++                    let n = t.xy * rq;
++                    let size = vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
++                    gxv = (tx.xy - n * tx.z) * rq * size;
++                    gyv = (ty.xy - n * ty.z) * rq * size;
++                }
++                if (ANISO > 1u) {
++                    grad_x = gxv;
++                    grad_y = gyv;
++                } else {
++                    mip_rho2 = max(dot(gxv, gxv), dot(gyv, gyv));
++                }
+                 aniso_on = true;
+             }
+         }
+@@ -2029,6 +2058,7 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
+     snapshot_run = prm(8u);
+     snapshot_inv = 1.0 / f32(snapshot_stride);
+     let mips = prm(9u);
++    full_quality = prm(10u) != 0u;  // adaptive quality (gpu.cpp): 0 while the extra texture work is paused
+     // Every set-up of a batch has the same frame and depth buffer: the batch key (gpu.cpp, cache.key) is FRAME's base, width and format and
+     // ZBUF's base and format, the only inputs of a set-up's frame and depth format words (30 to 39, fmt_words). So the pixel's frame and depth
+     // places are worked out once here, from the batch's first set-up, instead of on every change of set-up.
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index a3fc20b..88e7ae0 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1815,6 +1815,14 @@ double gpu_busy_ms() {
+ #endif
+ }
+ 
++double gpu_recent_busy_ms() {
++#ifdef PS2_GPU
++    return gpu::recent_busy_ms();
++#else
++    return 0.0;
++#endif
++}
++
+ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]}}; }
+ 
+ bool present() { return present(display_regs()); }
+diff --git a/runtime/src/gs/gs.hpp b/runtime/src/gs/gs.hpp
+index 4f5d888..54df4e0 100644
+--- a/runtime/src/gs/gs.hpp
++++ b/runtime/src/gs/gs.hpp
+@@ -132,6 +132,7 @@ void post_present();
+ std::uint32_t present_frame();  // the emulation frame the picture that is being presented belongs to (drawing thread)
+ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms);
+ double gpu_busy_ms();
++double gpu_recent_busy_ms();
+ std::uint64_t primitives_drawn();
+ void stats();
+ 
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 2091260..f39d423 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -552,6 +552,12 @@ bool request_state_operation(bool loading, const char *path, void (*complete)(bo
+ void set_video_options(std::uint32_t options) { g_video_options.store(options, std::memory_order_relaxed); }
+ std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
+ void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
++std::atomic<bool> g_quality_drop{false};
++void set_quality_drop(bool drop) { g_quality_drop.store(drop, std::memory_order_relaxed); }
++bool quality_drop() {
++    static const bool always = std::getenv("PS2_QUALITY_DROP_ALWAYS") != nullptr;  // measuring aid: the paused state for a whole run
++    return always || g_quality_drop.load(std::memory_order_relaxed);
++}
+ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
+ 
+ namespace {
+@@ -1473,6 +1479,7 @@ bool parse_axis(const std::string &spec, AxisPress &press) {
+ }
+ 
+ double gpu_busy_ms() { return gs::gpu_busy_ms(); }
++double gpu_recent_busy_ms() { return gs::gpu_recent_busy_ms(); }
+ 
+ #ifdef __EMSCRIPTEN__
+ EM_ASYNC_JS(void, ps2_browser_yield, (), {

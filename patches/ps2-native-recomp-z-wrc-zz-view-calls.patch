@@ -1,0 +1,34 @@
+diff --git a/runtime/src/ee_live.cpp b/runtime/src/ee_live.cpp
+index bcac173..a349fae 100644
+--- a/runtime/src/ee_live.cpp
++++ b/runtime/src/ee_live.cpp
+@@ -867,6 +867,15 @@ ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = k
+             if (t >= 0) out.push_back(static_cast<std::uint32_t>(t));
+             else if (ok) ok = no("is inside the module but was not translated by it", target);
+         };
++        // The target of a call or a jump (jal, j) that the module did not translate: its code calls the dispatcher there (a translation of a
++        // miss leaves out what was served already, served_calls), which finds that address anew, so it does not stop the view. WRC's
++        // rallycross reached such a call (to 0x0031AC10) from every library made for its miss at 0x002AE390, none could serve it, and each
++        // load of the event stopped 17 to 34 s for the same translation. PS2_EE_LIVE_VIEW_STRICT=1 keeps the old rule.
++        static const bool strict = ps2::os::env("PS2_EE_LIVE_VIEW_STRICT") == "1";
++        const auto to_far = [&](std::uint32_t target) {
++            if (!strict && target < m.size && index_of(target) < 0) return;
++            to(target);
++        };
+         const recomp::Insn i = recomp::decode(ck[2 * k + 1], base + off);
+         const recomp::Flow f = recomp::flow(i.op);
+         if (f == recomp::Flow::None) {
+@@ -890,11 +899,11 @@ ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = k
+             if (!always || g->reuse < 2) to(off + 8);
+             break;
+         case recomp::Flow::Call:
+-            to(target);
++            to_far(target);
+             to(off + 8);
+             break;
+         case recomp::Flow::Jump:
+-            to(target);
++            to_far(target);
+             break;
+         case recomp::Flow::JumpRegister:
+             if (i.rs() != 31) {
