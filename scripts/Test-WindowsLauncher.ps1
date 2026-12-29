@@ -26,6 +26,9 @@ Expect 'every choice reaches the command line' (Arguments @{ mode = 'ntsc'; pnac
         filter = 'aniso8'; mipmaps = 'trilinear'; look = 'fsr1'; display = 'fullscreen' }) `
     '--ntsc-pnach C:\p.pnach --wide-camera --render-scale auto --texture-filter aniso8 --mipmaps trilinear --picture-look fsr1 --vsync on --fullscreen'
 Expect 'NTSC needs no patch file of your own' (Arguments @{ mode = 'ntsc'; pnach = '' }) "--ntsc $(Arguments @{})"
+Expect 'patch options reach the command line' (Arguments @{ blur = 'off'; distance = 'on'; crowd = 'on'; ffb = 'on'; debug = 'on' }) `
+    "--mods motion-blur,draw-distance,crowd,ffb,debug-menu $(Arguments @{})"
+Expect 'a ratio replaces the camera choice' (Arguments @{ picture = '21:9' }) "--aspect 21:9 $(Arguments @{})"
 Expect 'PAL ignores a remembered patch file' (Arguments @{ mode = 'pal'; pnach = 'C:\p.pnach' }) (Arguments @{})
 
 $picture = Method 'SetPicture'
@@ -36,7 +39,7 @@ foreach ($case in @(
     [void]$picture.Invoke($null, @($case[0], $case[1]))
     Expect "$($case[0]) $($case[1])" ([Environment]::GetEnvironmentVariable($case[2])) $case[3]
 }
-foreach ($bad in @(@('--texture-filter', 'aniso3'), @('--mipmaps', 'yes'), @('--picture-look', 'metalfx'))) {
+foreach ($bad in @(@('--texture-filter', 'aniso3'), @('--mipmaps', 'yes'), @('--picture-look', 'metalfx'), @('--mods', 'turbo'), @('--aspect', '4:1'))) {
     $ErrorActionPreference = 'Continue'
     & $Exe $bad[0] $bad[1] --disc missing.iso 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'

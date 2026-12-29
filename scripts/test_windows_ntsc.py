@@ -51,7 +51,7 @@ class InstallTests(unittest.TestCase):
 
 
 class DirectLaunchTests(unittest.TestCase):
-    def run_direct(self, ntsc=True, save=True, scale=None, existing_card=None):
+    def run_direct(self, ntsc=True, save=True, scale=None, existing_card=None, mods=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -74,7 +74,7 @@ class DirectLaunchTests(unittest.TestCase):
         args = SimpleNamespace(SetupDirectory=root, DataDirectory=data, RenderScale=scale,
                                ControllerLayout=None, WindowSize=None, Fullscreen=False,
                                Widescreen=False, Headless=False, NoSave=not save, FrameLimit=0,
-                               NtscPnach=source if ntsc else None)
+                               NtscPnach=source if ntsc else None, Mods=mods, ModPnach=BUNDLED if mods else None)
         identity = dict(serial="SCES-53247", version="2.00", video="PAL", program="SCES_532.47")
         with patch.dict(os.environ, {}, clear=True), patch.object(
                 subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, patch("builtins.print"), \
@@ -115,15 +115,61 @@ class DirectLaunchTests(unittest.TestCase):
         self.assertNotIn("--patches", self.command)
         self.assertNotIn("PS2_FULL_DISPLAY", self.env)
 
+    def listed(self):
+        return Path(self.command[self.command.index("--patches") + 1]).read_text()
+
+    def test_options_on_a_pal_disc_stay_pal_and_use_the_pal_cache(self):
+        self.run_direct(ntsc=False, mods="motion-blur")
+        self.assertIn("--pal", self.command)
+        self.assertEqual(self.listed(), pnach["runtime_list"](BUNDLED, "Disable Motion Blur"))
+        self.assertEqual(Path(self.env["PS2_EE_LIVE"]).parent.name, "slot")
+        self.assertEqual(self.command[self.command.index("--memcard") + 1], str(self.data / "wrc-sces-53247.ps2"))
+        self.assertEqual(self.env["PS2_EE_CXX"], self.env["PS2_VU_CXX"])
+        self.assertNotIn("PS2_FULL_DISPLAY", self.env)
+        self.assertNotIn("--widescreen", self.command)
+
+    def test_options_with_ntsc_keep_the_ntsc_cache(self):
+        self.run_direct(mods="draw-distance")
+        self.assertIn("--ntsc", self.command)
+        self.assertEqual(self.listed(), pnach["runtime_list"](BUNDLED, "NTSC", "Extend Draw Distance"))
+        plain = pnach["install"](self.data.parent / "SCES-53247_CBBC2E7F.pnach", "SCES-53247", self.data.parent,
+                                 "slot", "SCES_532.47", self.data)[1]
+        self.assertEqual(Path(self.env["PS2_EE_LIVE"]).parent.name, f"slot-ntsc-{plain}")
+
+    def test_a_ratio_widens_and_stretches_the_picture(self):
+        self.run_direct(ntsc=False, mods="21:9")
+        self.assertIn("--widescreen", self.command)
+        self.assertEqual(self.env.get("PS2_STRETCH_ASPECT"), "21:9")
+
 
 BUNDLED = SCRIPTS.parent / "ntsc" / "SCES-53247_CBBC2E7F.pnach"
 
 
 class BundledPatchTests(unittest.TestCase):
-    def test_holds_only_the_ntsc_section_and_names_its_author(self):
+    def test_holds_every_section_and_names_its_author(self):
         text = BUNDLED.read_text(encoding="utf-8")
-        self.assertEqual([line for line in text.splitlines() if line.startswith("[")], ["[NTSC]"])
+        self.assertEqual([line for line in text.splitlines() if line.startswith("[")],
+                         ["[NTSC]", "[Enable Debug Menu]", "[Disable Motion Blur]", "[Improved FFB]",
+                          "[Extend Draw Distance]", "[Always Draw 3D Crowd]", "[16:10]", "[21:9]", "[32:9]"])
         self.assertIn("author=github.com/igorciz777", text)
+
+    def test_every_option_converts(self):
+        for mod, section in pnach["MODS"].items():
+            self.assertTrue(pnach["runtime_list"](BUNDLED, section), mod)
+        self.assertEqual(sorted(pnach["MODS"]), sorted(
+            ["debug-menu", "motion-blur", "ffb", "draw-distance", "crowd", "16:10", "21:9", "32:9"]))
+
+    def test_joins_the_chosen_sections_in_one_list(self):
+        both = pnach["sections_for"](["motion-blur", "crowd"], ntsc=True)
+        self.assertEqual(both, ["NTSC", "Disable Motion Blur", "Always Draw 3D Crowd"])
+        self.assertEqual(pnach["runtime_list"](BUNDLED, *both),
+                         "".join(pnach["runtime_list"](BUNDLED, section) for section in both))
+
+    def test_refuses_unknown_options_and_two_ratios(self):
+        with self.assertRaisesRegex(ValueError, "turbo"):
+            pnach["sections_for"](["turbo"], ntsc=False)
+        with self.assertRaisesRegex(ValueError, "one aspect"):
+            pnach["sections_for"](["16:10", "21:9"], ntsc=False)
 
     def test_converts_to_the_list_the_full_patch_file_gives(self):
         self.assertEqual(pnach["runtime_list"](BUNDLED, "NTSC"),

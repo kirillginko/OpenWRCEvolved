@@ -31,6 +31,9 @@ internal static class WrcRecomp
         "              [--frame-limit N] [--headless] [--no-save]\n" +
         "              [--ntsc]             60 Hz NTSC mode, patch by igorciz777 (experimental)\n" +
         "              [--ntsc-pnach PATH]  60 Hz from your own PCSX2 patch file instead\n" +
+        "              [--mods LIST]        igorciz777's options, separated by commas: motion-blur,\n" +
+        "                                   draw-distance, crowd, ffb, debug-menu\n" +
+        "              [--aspect 16:10|21:9|32:9]  wider picture (experimental)\n" +
         "              [--texture-filter console|aniso2|aniso4|aniso8|aniso16]\n" +
         "              [--mipmaps off|on|trilinear]\n" +
         "              [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1]\n\n" +
@@ -70,7 +73,13 @@ internal static class WrcRecomp
     // key, label, then value and text pairs; the first pair is the default.
     private static readonly string[][] Rows = {
         new[] { "mode", "Game mode", "pal", "PAL 50 Hz (original)", "ntsc", "NTSC 60 Hz (the game's own mode, experimental)" },
-        new[] { "picture", "Picture", "4:3", "4:3", "wide", "Wide race camera (16:9)" },
+        new[] { "picture", "Picture", "4:3", "4:3", "wide", "Wide race camera (16:9)", "16:10", "16:10 (experimental)",
+                "21:9", "21:9 (experimental)", "32:9", "32:9 (experimental)" },
+        new[] { "blur", "Motion blur", "on", "On (original)", "off", "Removed" },
+        new[] { "distance", "Draw distance", "off", "Original", "on", "Extended" },
+        new[] { "crowd", "Crowds", "off", "Original", "on", "Always 3D (may slow down)" },
+        new[] { "ffb", "Wheel force tuning", "off", "Original", "on", "Improved (for wheels)" },
+        new[] { "debug", "Debug menu", "off", "Off", "on", "On" },
         new[] { "scale", "Internal resolution", "1", "1x native", "2", "2x", "3", "3x", "4", "4x", "auto", "Auto (2x, drops to 1x when slow)" },
         new[] { "filter", "Texture filtering", "console", "Console (as the game asks)", "aniso2", "Anisotropic 2x",
                 "aniso4", "Anisotropic 4x", "aniso8", "Anisotropic 8x", "aniso16", "Anisotropic 16x" },
@@ -83,6 +92,10 @@ internal static class WrcRecomp
                 "wheel", "Wheel and pedals (input only)", "wheel-trace", "Wheel and pedals + USB trace (no force)",
                 "wheel-ffb", "Wheel + force feedback (1%, F7 to arm)" }
     };
+
+    // The names Pnach-Runtime.py knows the patch file's sections by.
+    private static readonly string[] Ratios = { "16:10", "21:9", "32:9" };
+    private static readonly string[] Mods = { "motion-blur", "draw-distance", "crowd", "ffb", "debug-menu" };
 
     private static string Choice(IDictionary<string, string> choices, string key)
     {
@@ -104,7 +117,16 @@ internal static class WrcRecomp
             if (choices.TryGetValue("pnach", out pnach) && pnach.Length > 0) AddOption(args, "--ntsc-pnach", pnach);
             else args.Add("--ntsc");
         }
-        if (Choice(choices, "picture") == "wide") args.Add("--wide-camera");
+        string picture = Choice(choices, "picture");
+        if (picture == "wide") args.Add("--wide-camera");
+        else if (Array.IndexOf(Ratios, picture) >= 0) AddOption(args, "--aspect", picture);
+        var mods = new List<string>();
+        if (Choice(choices, "blur") == "off") mods.Add("motion-blur");
+        if (Choice(choices, "distance") == "on") mods.Add("draw-distance");
+        if (Choice(choices, "crowd") == "on") mods.Add("crowd");
+        if (Choice(choices, "ffb") == "on") mods.Add("ffb");
+        if (Choice(choices, "debug") == "on") mods.Add("debug-menu");
+        if (mods.Count > 0) AddOption(args, "--mods", String.Join(",", mods));
         AddOption(args, "--render-scale", Choice(choices, "scale"));
         AddOption(args, "--texture-filter", Choice(choices, "filter"));
         AddOption(args, "--mipmaps", Choice(choices, "mipmaps"));
@@ -306,7 +328,10 @@ internal static class WrcRecomp
         string mode = "Play";
         bool direct = false;
         bool ntsc = false;
-        bool ownPatch = false;
+        string ownPatch = null;
+        var mods = new List<string>();
+        string ratio = null;
+        bool wideCamera = false;
         bool fullscreen = false;
         var options = new List<string>();
         bool picked = args.Length == 0;
@@ -327,7 +352,7 @@ internal static class WrcRecomp
                 case "--direct": direct = true; break;
                 case "--fullscreen": fullscreen = true; break;
                 case "--windowed": fullscreen = false; break;
-                case "--wide-camera": options.Add("-WideCamera"); break;
+                case "--wide-camera": options.Add("-WideCamera"); wideCamera = true; break;
                 case "--widescreen": options.Add("-Widescreen"); break;
                 case "--no-save": options.Add("-NoSave"); break;
                 case "--headless": options.Add("-Headless"); break;
@@ -367,7 +392,20 @@ internal static class WrcRecomp
                     if (!File.Exists(pnach))
                         throw new ArgumentException("Choose a readable PCSX2 patch file (.pnach) for --ntsc-pnach.");
                     AddOption(options, "-NtscPnach", pnach);
-                    ownPatch = true;
+                    ownPatch = pnach;
+                    break;
+                case "--mods":
+                    foreach (string mod in Value(args, ref i).Split(','))
+                    {
+                        if (Array.IndexOf(Mods, mod) < 0)
+                            throw new ArgumentException("Choose --mods from " + String.Join(", ", Mods) + ".");
+                        if (!mods.Contains(mod)) mods.Add(mod);
+                    }
+                    break;
+                case "--aspect":
+                    ratio = Value(args, ref i);
+                    if (Array.IndexOf(Ratios, ratio) < 0)
+                        throw new ArgumentException("Choose 16:10, 21:9 or 32:9 for --aspect.");
                     break;
                 default:
                     if (args[i].StartsWith("-", StringComparison.Ordinal) || disc != null)
@@ -377,6 +415,11 @@ internal static class WrcRecomp
             }
         }
 
+        if (ratio != null)
+        {
+            if (wideCamera) throw new ArgumentException("Choose --wide-camera or --aspect, not both.");
+            mods.Add(ratio);
+        }
         data = DataFolder(data);
         setup = Path.GetFullPath(String.IsNullOrEmpty(setup) ? Path.Combine(data, "cache", "setup") : setup);
         string lastDisc = Path.Combine(data, "disc.txt");
@@ -391,8 +434,14 @@ internal static class WrcRecomp
         if (direct && mode != "Play") throw new ArgumentException("--direct is a play option.");
 
         string support = InstallSupport(data);
-        // The built-in patch, by igorciz777 (ntsc/ in the source). A file of your own takes its place.
-        if (ntsc && !ownPatch) AddOption(options, "-NtscPnach", Path.Combine(support, "ntsc", "SCES-53247_CBBC2E7F.pnach"));
+        // The built-in patches, by igorciz777 (ntsc/ in the source). A file of your own takes their place.
+        string builtIn = Path.Combine(support, "ntsc", "SCES-53247_CBBC2E7F.pnach");
+        if (ntsc && ownPatch == null) AddOption(options, "-NtscPnach", builtIn);
+        if (mods.Count > 0)
+        {
+            AddOption(options, "-Mods", String.Join(",", mods));
+            AddOption(options, "-ModPnach", ownPatch ?? builtIn);
+        }
         if (direct)
         {
             string python = Path.Combine(setup, "portable", "python", "python.exe");

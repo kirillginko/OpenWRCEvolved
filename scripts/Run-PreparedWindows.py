@@ -97,6 +97,15 @@ def launch(args, disc, backend, identity, slot):
         install = runpy.run_path(str(CONVERTER))["install"]
         patches, key = install(args.NtscPnach, identity["serial"], backend, slot, identity["program"], player)
         cache = cache.with_name(f"{slot}-ntsc-{key}")
+    # Options from the patch file join the run's list. The cache stays the mode's own: the runtime
+    # recompiles only the functions that a patch changed.
+    mods = [mod for mod in (getattr(args, "Mods", None) or "").split(",") if mod]
+    listed = patches
+    if mods:
+        converter = runpy.run_path(str(CONVERTER))
+        listed, _ = converter["install"](args.ModPnach, identity["serial"], backend, slot, identity["program"], player,
+                                         converter["sections_for"](mods, ntsc=bool(patches)))
+    ratio = next((mod for mod in mods if mod in ("16:10", "21:9", "32:9")), None)
     env = os.environ.copy()
     if not env.get("PS2_GPU_BACKEND") and (cache / ".prefer-vulkan").is_file():
         env["PS2_GPU_BACKEND"] = "vulkan"
@@ -132,10 +141,14 @@ def launch(args, disc, backend, identity, slot):
         env.setdefault("PS2_GPU_SUBMIT_THREAD", "1")
     if args.WindowSize:
         env["PS2_WINDOW_SIZE"] = args.WindowSize
+    env.pop("PS2_STRETCH_ASPECT", None)
+    if ratio:
+        env["PS2_STRETCH_ASPECT"] = ratio
     if patches:
-        # The game's own NTSC mode, set up as MacRun does: show the whole 512 line picture, and compile
-        # the code only this mode reaches while the game waits.
+        # The game's own NTSC mode shows the whole 512 line picture, as under MacRun.
         env.setdefault("PS2_FULL_DISPLAY", "1")
+    if listed:
+        # Compile the code that only a patched run reaches while the game waits.
         env.update(PS2_EE_CXX=str(compiler), PS2_EE_INTERACTIVE="0", PS2_EE_LIVE_REPEATED_INTERPRET="0")
         if args.RenderScale in (None, "1"):
             env.setdefault("PS2_TILE_THREAD", "1")
@@ -143,15 +156,15 @@ def launch(args, disc, backend, identity, slot):
 
     command = [str(runner), "--disc", disc.as_posix(), "--game-dir", str(player), "--no-record",
                "--pal" if identity["video"] == "PAL" and not patches else "--ntsc"]
-    if patches:
-        command.extend(("--patches", str(patches)))
+    if listed:
+        command.extend(("--patches", str(listed)))
     if not args.Headless:
         command.append("--window")
     if args.Fullscreen:
         command.append("--fullscreen")
     if getattr(args, "WideCamera", False):
         env["PS2_WIDE_CAMERA"] = "1"
-    if args.Widescreen or getattr(args, "WideCamera", False):
+    if args.Widescreen or getattr(args, "WideCamera", False) or ratio:
         command.append("--widescreen")
     if not args.NoSave:
         card = player / f"wrc-{identity['serial'].lower()}.ps2"
@@ -188,6 +201,8 @@ def main():
         parser.add_argument(f"-{flag}", action="store_true")
     parser.add_argument("-WindowSize")
     parser.add_argument("-NtscPnach", type=Path)
+    parser.add_argument("-Mods")
+    parser.add_argument("-ModPnach", type=Path)
     parser.add_argument("-Presentation", type=str.lower, choices=("standard", "sdl"))
     parser.add_argument("-VSync", type=str.lower, choices=("auto", "on", "off"), default="auto")
     parser.add_argument("-RenderScale", choices=("1", "2", "3", "4", "auto"))

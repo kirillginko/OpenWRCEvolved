@@ -13,6 +13,8 @@ param(
     [ValidateSet('classic', 'racing-triggers', 'wheel')][string]$ControllerLayout,
     [ValidatePattern('^[0-9]{3,4}x[0-9]{3,4}$')][string]$WindowSize,
     [string]$NtscPnach,
+    [string]$Mods,
+    [string]$ModPnach,
     [int[]]$CaptureFrame,
     [string[]]$Press,
     [switch]$Direct,
@@ -37,6 +39,8 @@ $archive = if ($BackendArchive) { (Resolve-Path -LiteralPath $BackendArchive).Pa
 $archiveHash = '4548F2B3354BB7CD10A42E93B1769AC4D21F69A1F22037F41A8B12A3C146DC4E'
 $discPath = (Resolve-Path -LiteralPath $Disc).Path
 $pnachPath = if ($NtscPnach) { (Resolve-Path -LiteralPath $NtscPnach).Path }
+$modPath = if ($Mods) { (Resolve-Path -LiteralPath $ModPnach).Path }
+$ratio = @($Mods -split ',' | Where-Object { $_ -in '16:10', '21:9', '32:9' }) | Select-Object -First 1
 if (![IO.File]::Exists($discPath) -or [IO.Path]::GetExtension($discPath) -ine '.iso') {
     throw 'Choose an extracted PS2 DVD ISO.'
 }
@@ -103,8 +107,8 @@ try {
     $identity = $identityJson | ConvertFrom-Json
     $game = $identity.runner_slot
     Write-Host "WRC: Rally Evolved $($identity.serial) $($identity.version) ($($identity.video))"
-    if ($pnachPath -and $identity.serial -ne 'SCES-53247') {
-        throw 'The NTSC patch is for SCES-53247. This disc is a different edition.'
+    if (($pnachPath -or $modPath) -and $identity.serial -ne 'SCES-53247') {
+        throw 'The patches are for SCES-53247. This disc is a different edition.'
     }
 
     $env:MSYSTEM = 'MINGW64'
@@ -154,6 +158,17 @@ try {
             --serial $identity.serial --backend $backend --slot $game --program $identity.program
         if ($LASTEXITCODE) { throw 'The NTSC patch file cannot be used. See the message above.' }
         $ntsc = $ntscJson | ConvertFrom-Json
+    }
+    # Options from the patch file join the run's list. The cache stays the mode's own: the runtime
+    # recompiles only the functions that a patch changed.
+    $patchList = if ($ntsc) { $ntsc.list }
+    if ($modPath) {
+        $modOptions = @($modPath, '--install', $player, '--serial', $identity.serial, '--backend', $backend,
+            '--slot', $game, '--program', $identity.program, '--mods', $Mods)
+        if ($ntsc) { $modOptions += '--with-ntsc' }
+        $modJson = & $python -B -I (Join-Path $PSScriptRoot 'Pnach-Runtime.py') @modOptions
+        if ($LASTEXITCODE) { throw 'The patch options cannot be used. See the message above.' }
+        $patchList = ($modJson | ConvertFrom-Json).list
     }
     $palRuntime = $runtime
     if ($ntsc) { $runtime = "$runtime-ntsc-$($ntsc.key)" }
@@ -224,10 +239,11 @@ try {
     }
     if ($WindowSize) { $env:PS2_WINDOW_SIZE = $WindowSize }
     if ($WideCamera) { $env:PS2_WIDE_CAMERA = "1" }
-    if ($ntsc) {
-        # As MacRun does: show the whole 512 line picture, and compile the code only this mode reaches
-        # while the game waits.
-        if (!$env:PS2_FULL_DISPLAY) { $env:PS2_FULL_DISPLAY = '1' }
+    $env:PS2_STRETCH_ASPECT = $ratio
+    # The game's own NTSC mode shows the whole 512 line picture, as under MacRun.
+    if ($ntsc -and !$env:PS2_FULL_DISPLAY) { $env:PS2_FULL_DISPLAY = '1' }
+    if ($patchList) {
+        # Compile the code that only a patched run reaches while the game waits.
         $env:PS2_EE_CXX = $compiler
         $env:PS2_EE_INTERACTIVE = '0'
         $env:PS2_EE_LIVE_REPEATED_INTERPRET = '0'
@@ -239,9 +255,9 @@ try {
     $runnerArgs = @('--disc', $discUnix, '--game-dir', $player, '--no-record')
     if (!$Headless) { $runnerArgs += '--window' }
     if ($Fullscreen) { $runnerArgs += '--fullscreen' }
-    if ($Widescreen -or $WideCamera) { $runnerArgs += '--widescreen' }
+    if ($Widescreen -or $WideCamera -or $ratio) { $runnerArgs += '--widescreen' }
     $runnerArgs += if ($identity.video -eq 'PAL' -and !$ntsc) { '--pal' } else { '--ntsc' }
-    if ($ntsc) { $runnerArgs += '--patches', $ntsc.list }
+    if ($patchList) { $runnerArgs += '--patches', $patchList }
     if (!$NoSave) {
         $card = Join-Path $player ("wrc-" + $identity.serial.ToLowerInvariant() + '.ps2')
         if ($ntsc) {

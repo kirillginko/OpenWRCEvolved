@@ -1,0 +1,40 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index 890a25d..20e26c8 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1432,7 +1432,7 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+         if (g_texture) SDL_DestroyTexture(g_texture);
+         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
+         if (!ps2::wide::enabled())
+-             SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
++             SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(static_cast<float>(w) / ps2::wide::aspect(ps2::g_options.widescreen) + 0.5f));
+         g_tex_w = w;
+         g_tex_h = h;
+     }
+diff --git a/runtime/include/ps2/wide.hpp b/runtime/include/ps2/wide.hpp
+index c20d0f2..3686e3c 100644
+--- a/runtime/include/ps2/wide.hpp
++++ b/runtime/include/ps2/wide.hpp
+@@ -26,8 +26,21 @@ inline void resize(int width, int height) {
+     target.store(ratio < original ? original : ratio > 32.f / 9.f ? 32.f / 9.f : ratio, std::memory_order_relaxed);
+ }
+ 
++// A patch file's 16:10, 21:9 and 32:9 codes change the game's 16:9 constant. The picture must then be
++// stretched to the same ratio, which PS2_STRETCH_ASPECT names. 16:9 otherwise.
++inline float stretch() {
++    static const float ratio = [] {
++        const char *value = std::getenv("PS2_STRETCH_ASPECT");
++        if (value && std::strcmp(value, "16:10") == 0) return 16.f / 10.f;
++        if (value && std::strcmp(value, "21:9") == 0) return 21.f / 9.f;
++        if (value && std::strcmp(value, "32:9") == 0) return 32.f / 9.f;
++        return 16.f / 9.f;
++    }();
++    return ratio;
++}
++
+ inline float aspect(bool legacy) {
+-    if (!enabled()) return legacy ? 16.f / 9.f : original;
++    if (!enabled()) return legacy ? stretch() : original;
+     return active.load(std::memory_order_relaxed);
+ }
+ 

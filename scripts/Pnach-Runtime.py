@@ -20,8 +20,25 @@ EXTENDED_WRITES = {0x0: 1, 0x1: 2, 0x2: 4}
 LINE = re.compile(r"^patch\s*=\s*([01])\s*,\s*EE\s*,\s*([0-9A-Fa-f]{1,8})\s*,\s*(\w+)\s*,\s*([0-9A-Fa-f]{1,16})\s*$")
 
 
+# The launcher's names for the sections it can add to a run, apart from NTSC.
+MODS = {"debug-menu": "Enable Debug Menu", "motion-blur": "Disable Motion Blur", "ffb": "Improved FFB",
+        "draw-distance": "Extend Draw Distance", "crowd": "Always Draw 3D Crowd",
+        "16:10": "16:10", "21:9": "21:9", "32:9": "32:9"}
+RATIOS = ("16:10", "21:9", "32:9")
+
+
 class PnachError(ValueError):
     pass
+
+
+def sections_for(mods, ntsc):
+    """The patch file sections that the chosen options stand for, NTSC first."""
+    unknown = [mod for mod in mods if mod not in MODS]
+    if unknown:
+        raise PnachError(f"There is no patch option called {unknown[0]}. Choose from {', '.join(MODS)}.")
+    if sum(mod in RATIOS for mod in mods) > 1:
+        raise PnachError("Choose only one aspect ratio.")
+    return (["NTSC"] if ntsc else []) + [MODS[mod] for mod in mods]
 
 
 def section_lines(text, section):
@@ -81,20 +98,21 @@ def convert(text, section):
     return entries
 
 
-def runtime_list(source, section):
-    """The --patches list for one section of a patch file, as text."""
-    entries = convert(source.read_text(encoding="utf-8-sig", errors="replace"), section)
+def runtime_list(source, *sections):
+    """The --patches list for sections of a patch file, as text."""
+    text = source.read_text(encoding="utf-8-sig", errors="replace")
+    entries = [entry for section in sections for entry in convert(text, section)]
     return "".join(f"{p} {a:08X} {s} {v:08X}\n" if p == 2 else f"{p} {a:08X} {s} {v:X}\n"
                    for p, a, s, v in entries)
 
 
-def install(source, serial, backend, slot, program, data):
-    """Check a player's NTSC patch file and keep its runtime list under data/cache/ntsc, for Windows.
+def install(source, serial, backend, slot, program, data, sections=("NTSC",)):
+    """Check a patch file and keep the runtime list of its sections under data/cache/ntsc, for Windows.
 
     Returns the list's path and the key that names it and the NTSC cache. MacRun does the same steps.
     """
     if serial != "SCES-53247":
-        raise PnachError("The NTSC patch is for SCES-53247. This disc is a different edition.")
+        raise PnachError("The patches are for SCES-53247. This disc is a different edition.")
     # PCSX2 names patch files after the CRC of the executable they were written for.
     named = re.search(r"_([0-9A-Fa-f]{8})\.pnach$", source.name)
     if named:
@@ -102,7 +120,7 @@ def install(source, serial, backend, slot, program, data):
         actual = f"{crc((backend / 'games' / slot / 'disc' / program).read_bytes()):08X}"
         if named.group(1).upper() != actual:
             raise PnachError(f"The patch file is for CRC {named.group(1).upper()}, but this disc's program is {actual}.")
-    listed = runtime_list(source, "NTSC").encode("ascii")
+    listed = runtime_list(source, *sections).encode("ascii")
     key = hashlib.sha256(listed).hexdigest()[:16]
     folder = data / "cache" / "ntsc"
     folder.mkdir(parents=True, exist_ok=True)
@@ -119,12 +137,16 @@ def main():
     parser.add_argument("--install", type=Path, metavar="DATA", help="keep the list under DATA and print its path")
     for name in ("serial", "backend", "slot", "program"):
         parser.add_argument("--" + name)
+    parser.add_argument("--mods", help="with --install: patch options to add, separated by commas")
+    parser.add_argument("--with-ntsc", action="store_true", help="with --mods: the NTSC section as well")
     args = parser.parse_args()
     if bool(args.output) == bool(args.install):
         parser.error("Give either an output file or --install.")
     try:
         if args.install:
-            target, key = install(args.pnach, args.serial, Path(args.backend), args.slot, args.program, args.install)
+            sections = sections_for(args.mods.split(","), args.with_ntsc) if args.mods else ["NTSC"]
+            target, key = install(args.pnach, args.serial, Path(args.backend), args.slot, args.program, args.install,
+                                  sections)
             print(json.dumps({"list": str(target), "key": key}))
         else:
             args.output.write_text(runtime_list(args.pnach, args.section), encoding="ascii")

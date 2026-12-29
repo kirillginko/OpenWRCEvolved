@@ -118,7 +118,7 @@ WrcRecomp.app/Contents/MacOS/WrcRecomp --disc '/path/to/WRC Rally Evolved.iso' -
 
 ### 60 Hz with the game's own NTSC mode (experimental)
 
-The PAL disc has no 60 Hz option, and forcing 60 Hz console timing alone (`--refresh-rate 60`) makes the whole game run 20% fast, because it advances 1/50 s per frame. The PAL program still contains NTSC code that runs at 60 Hz with a 1/60 s step. A PCSX2 patch file for SCES-53247 (program CRC `CBBC2E7F`) with an `[NTSC]` section can switch it on. The patch is by [igorciz777](https://github.com/igorciz777). The Windows EXE includes that section (`ntsc/`): choose NTSC in the settings window or pass `--ntsc`. It is their work and is not covered by this repository's MIT license. On macOS, supply your own copy of the file.
+The PAL disc has no 60 Hz option, and forcing 60 Hz console timing alone (`--refresh-rate 60`) makes the whole game run 20% fast, because it advances 1/50 s per frame. The PAL program still contains NTSC code that runs at 60 Hz with a 1/60 s step. A PCSX2 patch file for SCES-53247 (program CRC `CBBC2E7F`) with an `[NTSC]` section can switch it on. The patch is by [igorciz777](https://github.com/igorciz777). The Windows EXE includes their whole patch file (`ntsc/`): choose NTSC in the settings window or pass `--ntsc`. The window also offers their other options, which `--mods motion-blur,draw-distance,crowd,ffb,debug-menu` and `--aspect 16:10|21:9|32:9` set from the command line (experimental, not yet tried on a Windows PC). It is their work and is not covered by this repository's MIT license. On macOS, supply your own copy of the file.
 
 ```bash
 WrcRecomp.app/Contents/MacOS/WrcRecomp --prepare --disc '/path/to/WRC Rally Evolved.iso' --ntsc-pnach '/path/to/SCES-53247_CBBC2E7F.pnach'
