@@ -1,0 +1,1054 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5b5b64a..710ba19 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -246,6 +246,17 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
+         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
++    # the picture looks fsr1 and metalfx (upscale.cpp)
++    set(PS2_UPSCALE_WGSL "${CMAKE_BINARY_DIR}/upscale_wgsl.cpp")
++    add_custom_command(OUTPUT "${PS2_UPSCALE_WGSL}"
++        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/upscale.wgsl -DOUT=${PS2_UPSCALE_WGSL} -DNAME=kUpscaleShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
++        DEPENDS runtime/src/gs/gpu/upscale.wgsl cmake/embed.cmake)
++    set(PS2_UPSCALE_SOURCES runtime/src/gs/gpu/upscale.cpp "${PS2_UPSCALE_WGSL}")
++    if(APPLE)
++        # compiled by the C++ compiler as Objective-C++, so the project needs no second language
++        list(APPEND PS2_UPSCALE_SOURCES runtime/src/gs/gpu/metalfx.mm)
++        set_source_files_properties(runtime/src/gs/gpu/metalfx.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc")
++    endif()
+     # The experimental hardware drawing path (hwdraw*, hwcache*, hwstat*): off unless PS2_GPU_HW=1 is set. The browser build
+     # compiles the three files as empty stubs and embeds none of its shaders.
+     set(PS2_HW_SOURCES runtime/src/gs/gpu/hwdraw.cpp runtime/src/gs/gpu/hwstat.cpp runtime/src/gs/gpu/hwcache.cpp)
+@@ -265,7 +276,7 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+         list(APPEND PS2_HW_SOURCES "${PS2_HW_WGSL}" "${PS2_HW_SYNC_WGSL}" "${PS2_CACHE_WGSL}")
+     endif()
+     if(NOT PS2_PREBUILT)
+-        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
++        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_UPSCALE_SOURCES} ${PS2_HW_SOURCES})
+     endif()
+     target_compile_definitions(ps2runtime ${PS2_API} PS2_GPU)
+     if(EMSCRIPTEN)
+@@ -282,6 +293,10 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+         endif()
+         if(APPLE)
+             target_link_libraries(ps2runtime ${PS2_API} "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
++            find_library(PS2_METALFX_FRAMEWORK MetalFX)  # weak: only macOS 13 or newer has it (metalfx.mm)
++            if(PS2_METALFX_FRAMEWORK)
++                target_link_libraries(ps2runtime ${PS2_API} "-weak_framework MetalFX")
++            endif()
+         endif()
+     endif()
+     # the GS's mipmapping in the software reference and the draw program, no game data (docs/mipmap.md): ninja ps2mipmaptest
+diff --git a/host/keymap.cpp b/host/keymap.cpp
+index 54d82ab..98811be 100644
+--- a/host/keymap.cpp
++++ b/host/keymap.cpp
+@@ -121,12 +121,12 @@ bool lookup(const std::string &text, int &input) {
+ const char *action_name(int action) { return kInfo[action].name; }
+ 
+ const char *look_name(int look) {
+-    static const char *const names[kLookCount] = {"Crisp", "Crisp + smooth edges", "Soft", "Soft + smooth edges", "Sharp", "Sharp + smooth edges"};
++    static const char *const names[] = {"Crisp", "Crisp + smooth edges", "Soft", "Soft + smooth edges", "Sharp", "Sharp + smooth edges", "FSR 1", "MetalFX"};
+     return names[look < 0 || look >= kLookCount ? 0 : look];
+ }
+ 
+ const char *look_word(int look) {
+-    static const char *const words[kLookCount] = {"crisp", "crisp_edges", "soft", "soft_edges", "sharp", "sharp_edges"};
++    static const char *const words[] = {"crisp", "crisp_edges", "soft", "soft_edges", "sharp", "sharp_edges", "fsr1", "metalfx"};
+     return words[look < 0 || look >= kLookCount ? 0 : look];
+ }
+ 
+@@ -277,7 +277,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
+             int found = -1;
+             for (int i = 0; i < kLookCount; ++i)
+                 if (v == squash(look_word(i)) || v == std::to_string(i)) found = i;
+-            if (found < 0) bad("look is sharp edges, sharp, crisp, crisp edges, soft or soft edges, ignored");
++            if (found < 0) bad("look is sharp edges, sharp, crisp, crisp edges, soft, soft edges, fsr1 or (on a Mac) metalfx, ignored");
+             else config.look = found;
+             continue;
+         }
+@@ -398,6 +398,8 @@ std::string default_file_text() {
+         "#   crisp_edges   crisp, and the jagged stairs along edges are smoothed\n"
+         "#   soft          a smooth blend, like an old TV\n"
+         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
++        "#   fsr1          AMD FidelityFX Super Resolution 1: enlarges along edges, then sharpens (experimental)\n"
++        "#   metalfx       Apple's MetalFX spatial scaler, on a Mac with macOS 13 or newer (experimental)\n"
+         "look = " + std::string(look_word(kDefaultLook)) + "\n"
+         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip). Used when the game\n"
+         "# starts; the quick menu (F1) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
+diff --git a/host/keymap.hpp b/host/keymap.hpp
+index 0003a66..4394d04 100644
+--- a/host/keymap.hpp
++++ b/host/keymap.hpp
+@@ -41,7 +41,11 @@ struct Config {
+ };
+ 
+ // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
+-constexpr int kLookCount = 6;
++#ifdef __APPLE__
++constexpr int kLookCount = 8;  // metalfx, the last one, exists on macOS only
++#else
++constexpr int kLookCount = 7;
++#endif
+ constexpr int kDefaultLook = 5;
+ const char *look_name(int look);           // "Soft + smooth edges", for the title and the key card
+ const char *look_word(int look);           // the word written in keys.ini
+diff --git a/host/window.cpp b/host/window.cpp
+index bd9a4c4..890a25d 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2091,7 +2091,7 @@ bool open_window(bool fullscreen) {
+     if (const std::string word = ps2::os::env("PS2_LOOK"); !word.empty()) {
+         for (int i = 0; i < keymap::kLookCount; ++i)
+             if (word == keymap::look_word(i) || word == std::to_string(i)) g_look = i, g_look_forced = true;
+-        if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
++        if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges, fsr1, metalfx (macOS) or 0 to %d, ignored\n", word.c_str(), keymap::kLookCount - 1);
+     }
+     load_keys();
+     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index bdc7e7f..ffde8b8 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -4,6 +4,7 @@
+ #include "overlay.hpp"
+ #include "setup.hpp"
+ #include "tiles.hpp"
++#include "upscale.hpp"
+ #include "ps2/hitch.hpp"
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+@@ -485,6 +486,7 @@ std::vector<std::uint32_t> g_shape_params;  // the parameter records of this sub
+ namespace post {
+ struct Job {
+     WGPUCommandEncoder enc = nullptr;
++    WGPUCommandEncoder tail = nullptr;  // the rest of the picture's work, after MetalFX (encode_picture)
+     WGPUTexture texture = nullptr;  // present this surface texture after the submit (with its view)
+     WGPUTextureView view = nullptr;
+     WGPUBuffer data = nullptr, params = nullptr;
+@@ -3398,6 +3400,15 @@ void query_mapped(WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
+     else g_query_pending = false;
+ }
+ 
++// The end of a picture that MetalFX enlarges: its command buffer goes between the frame's and the one that draws into the window.
++void submit_tail(WGPUCommandEncoder tail) {
++    upscale::run_metalfx();
++    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(tail, nullptr);
++    wgpuQueueSubmit(g_queue, 1, &cmd);
++    wgpuCommandBufferRelease(cmd);
++    wgpuCommandEncoderRelease(tail);
++}
++
+ namespace post {
+ // The calls submit() makes after recording, in the same order (upload_data, the parameter records, finish, submit, the timestamps' map,
+ // the poll; then present()'s present and releases).
+@@ -3414,6 +3425,8 @@ void run(Job &j) {
+     wgpuQueueSubmit(g_queue, 1, &cmd);
+     wgpuCommandBufferRelease(cmd);
+     wgpuCommandEncoderRelease(j.enc);
++    if (j.tail) submit_tail(j.tail);
++    j.tail = nullptr;
+     if (j.measure) {
+         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+         cb.mode = WGPUCallbackMode_AllowProcessEvents;
+@@ -3602,7 +3615,9 @@ void ensure_capacity() {
+ 
+ // The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
+ // that present pass instead of g_blit, and no overlay.
+-void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr) {
++// With `scaled` the picture was enlarged before (upscale.hpp) and is drawn 1:1 at whole window pixels.
++void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr,
++                    upscale::Kind scaled = upscale::Kind::none) {
+     WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+     color.view = view;
+     color.loadOp = WGPULoadOp_Clear;
+@@ -3616,9 +3631,16 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
+     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+     const float aspect = wide::aspect(g_options.widescreen);
+     const float vw = std::min(w, h * aspect), vh = vw / aspect;
+-    wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+-    wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
+-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
++    if (scaled != upscale::Kind::none) {
++        const float ow = std::floor(vw), oh = std::floor(vh);
++        wgpuRenderPassEncoderSetViewport(rp, std::floor((w - ow) * 0.5f), std::floor((h - oh) * 0.5f), ow, oh, 0.0f, 1.0f);
++        wgpuRenderPassEncoderSetPipeline(rp, upscale::final_pipeline(scaled));
++        wgpuRenderPassEncoderSetBindGroup(rp, 0, upscale::final_group(scaled), 0, nullptr);
++    } else {
++        wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
++        wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
++        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
++    }
+     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+     if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
+         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
+@@ -3633,6 +3655,124 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
+     wgpuRenderPassEncoderRelease(rp);
+ }
+ 
++// blit.wgsl's options for a look: the looks of upscale.hpp are drawn as sharp_edges where they cannot run.
++std::uint32_t blit_options(std::uint32_t look) { return look == upscale::kFsr1Look || look == upscale::kMetalFxLook ? upscale::kFallbackLook : look; }
++
++// The picture (its parameters are post::g_blit) with a look into `view`. The returned encoder, if any, is for submit_tail after enc's submit.
++// `timestamps` are the first pass's two; a second pass (`passes`) writes the next two, so first to last covers MetalFX's work between them.
++WGPUCommandEncoder encode_picture(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, std::uint32_t look,
++                                  std::uint32_t *passes = nullptr) {
++    const upscale::Kind kind = upscale::prepare({g_device, g_queue, g_surface_format, g_scratch, g_blit_params}, look, post::g_blit[0], post::g_blit[1],
++                                                post::g_blit[5], post::g_blit[6]);
++    if (kind == upscale::Kind::none) {
++        encode_present(enc, view, timestamps);
++        return nullptr;
++    }
++    WGPUPassTimestampWrites second = WGPU_PASS_TIMESTAMP_WRITES_INIT;
++    if (timestamps) {
++        second = *timestamps;
++        second.beginningOfPassWriteIndex += 2;
++        second.endOfPassWriteIndex += 2;
++    }
++    if (passes) *passes = 2;
++    upscale::encode_first(enc, kind, timestamps);
++    WGPUCommandEncoder tail = kind == upscale::Kind::metalfx ? wgpuDeviceCreateCommandEncoder(g_device, nullptr) : nullptr;
++    encode_present(tail ? tail : enc, view, timestamps ? &second : nullptr, nullptr, kind);
++    return tail;
++}
++
++// PS2_LOOK_BENCH=<folder>: after every profiled present of a PS2_GPU_PROFILE window run, the same picture goes through each of the looks
++// sharp, sharp_edges, fsr1 and metalfx: written to <folder>/<frame>-<look>.ppm (the window's pixels), and timed. The time is the wall time
++// of 60 pictures in a row, with the chip idle before and nothing else on it, divided by 60; the looks take turns over 5 rounds (the median).
++void look_bench() {
++    static const std::string folder = os::env("PS2_LOOK_BENCH");
++    const std::uint32_t w = g_surface_width, h = g_surface_height;
++    if (folder.empty() || !w || !h) return;
++    constexpr std::uint32_t looks[] = {4, 5, upscale::kFsr1Look, upscale::kMetalFxLook};
++    constexpr int kLooks = 4, kRounds = 5, kPictures = 60;
++    const char *const names[kLooks] = {"sharp", "sharp_edges", "fsr1", "metalfx"};
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.size = {w, h, 1};
++    td.format = g_surface_format;
++    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
++    WGPUTexture tex = wgpuDeviceCreateTexture(g_device, &td);
++    WGPUTextureView v = wgpuTextureCreateView(tex, nullptr);
++    const auto draw = [&](std::uint32_t look) {
++        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
++        WGPUCommandEncoder tail = encode_picture(enc, v, nullptr, look);
++        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
++        wgpuQueueSubmit(g_queue, 1, &cmd);
++        wgpuCommandBufferRelease(cmd);
++        wgpuCommandEncoderRelease(enc);
++        if (tail) submit_tail(tail);
++    };
++    const auto options = [&](std::uint32_t look) {
++        const std::uint32_t o = blit_options(look);
++        wgpuQueueWriteBuffer(g_queue, g_blit_params, 28, &o, 4);
++    };
++    const std::uint32_t row = (w * 4 + 255) / 256 * 256;
++    const std::uint64_t bytes = static_cast<std::uint64_t>(row) * h;
++    double ms[kLooks][kRounds];
++    for (int r = 0; r < kRounds; ++r)
++        for (int k = 0; k < kLooks; ++k) {
++            options(looks[k]);
++            draw(looks[k]);  // makes the look's textures, and wakes the chip
++            wait_idle();
++            const auto from = std::chrono::steady_clock::now();
++            for (int i = 0; i < kPictures; ++i) draw(looks[k]);
++            wait_idle();
++            ms[k][r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count() / kPictures;
++        }
++    for (int k = 0; k < kLooks; ++k) {
++        options(looks[k]);
++        draw(looks[k]);
++        WGPUBuffer read = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
++        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
++        WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++        src.texture = tex;
++        WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
++        dst.buffer = read;
++        dst.layout.bytesPerRow = row;
++        dst.layout.rowsPerImage = h;
++        const WGPUExtent3D size = {w, h, 1};
++        wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &size);
++        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
++        wgpuQueueSubmit(g_queue, 1, &cmd);
++        wgpuCommandBufferRelease(cmd);
++        wgpuCommandEncoderRelease(enc);
++        bool done = false;
++        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
++        cb.mode = WGPUCallbackMode_AllowProcessEvents;
++        cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
++        cb.userdata1 = &done;
++        wgpuBufferMapAsync(read, WGPUMapMode_Read, 0, bytes, cb);
++        wait_until(done);
++        const std::string path = folder + "/" + std::to_string(frame_count()) + "-" + names[k] + ".ppm";
++        const auto *b = static_cast<const std::uint8_t *>(wgpuBufferGetConstMappedRange(read, 0, bytes));
++        std::FILE *f = b ? os::open(path.c_str(), "wb") : nullptr;
++        if (f) {
++            const bool bgra = g_surface_format == WGPUTextureFormat_BGRA8Unorm || g_surface_format == WGPUTextureFormat_BGRA8UnormSrgb;
++            std::fprintf(f, "P6\n%u %u\n255\n", w, h);
++            std::vector<std::uint8_t> line(w * 3);
++            for (std::uint32_t y = 0; y < h; ++y) {
++                const std::uint8_t *p = b + static_cast<std::size_t>(row) * y;
++                for (std::uint32_t x = 0; x < w; ++x, p += 4) line[x * 3] = p[bgra ? 2 : 0], line[x * 3 + 1] = p[1], line[x * 3 + 2] = p[bgra ? 0 : 2];
++                std::fwrite(line.data(), 1, line.size(), f);
++            }
++            std::fclose(f);
++        }
++        wgpuBufferUnmap(read);
++        wgpuBufferRelease(read);
++        std::sort(ms[k], ms[k] + kRounds);
++        std::fprintf(stderr, "[look-bench] frame %llu %s: %.3f ms a picture (%.3f to %.3f), %u x %u to %u x %u in a %u x %u window%s\n",
++                     static_cast<unsigned long long>(frame_count()), names[k], ms[k][kRounds / 2], ms[k][0], ms[k][kRounds - 1], post::g_blit[0], post::g_blit[1],
++                     post::g_blit[5], post::g_blit[6], w, h, f ? "" : ", picture not written");
++    }
++    wgpuQueueWriteBuffer(g_queue, g_blit_params, 28, &post::g_blit[7], 4);
++    wgpuTextureViewRelease(v);
++    wgpuTextureRelease(tex);
++}
++
+ // PS2_BLIT_CHECK: the present pass of g_blit and of g_blit_ref into two textures of the window's size, read back and compared byte by byte.
+ // Runs after a profiled submit has finished, so the picture and present()'s parameters are the ones the window just got.
+ void blit_check() {
+@@ -3730,24 +3870,28 @@ void profile_submit(WGPUTextureView present_view) {
+         wgpuComputePassEncoderEnd(pass);
+         wgpuComputePassEncoderRelease(pass);
+     }
+-    const std::uint32_t timed = n + (present_view && n < kMax ? 1u : 0u);
+-    if (timed > n) {
++    std::uint32_t timed = n;
++    WGPUCommandEncoder tail = nullptr;
++    if (present_view && n + 1 < kMax) {
++        std::uint32_t passes = 1;
+         WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+         writes.querySet = g_profile_queries;
+         writes.beginningOfPassWriteIndex = n * 2;
+         writes.endOfPassWriteIndex = n * 2 + 1;
+-        encode_present(enc, present_view, &writes);
++        tail = encode_picture(enc, present_view, &writes, ps2::video_options(), &passes);
++        timed += passes;
+     } else if (present_view) {
+-        encode_present(enc, present_view, nullptr);
++        tail = encode_picture(enc, present_view, nullptr, ps2::video_options());
+     }
+     if (timed) {
+-        wgpuCommandEncoderResolveQuerySet(enc, g_profile_queries, 0, timed * 2, g_profile_resolve, 0);
+-        wgpuCommandEncoderCopyBufferToBuffer(enc, g_profile_resolve, 0, g_profile_read, 0, timed * 16);
++        wgpuCommandEncoderResolveQuerySet(tail ? tail : enc, g_profile_queries, 0, timed * 2, g_profile_resolve, 0);
++        wgpuCommandEncoderCopyBufferToBuffer(tail ? tail : enc, g_profile_resolve, 0, g_profile_read, 0, timed * 16);
+     }
+     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+     wgpuQueueSubmit(g_queue, 1, &cmd);
+     wgpuCommandBufferRelease(cmd);
+     wgpuCommandEncoderRelease(enc);
++    if (tail) submit_tail(tail);
+     if (timed) {
+         bool done = false;
+         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+@@ -3768,11 +3912,11 @@ void profile_submit(WGPUTextureView present_view) {
+         }
+         if (t && timed > n)
+             std::fprintf(g_profile_out, "%llu %u present %llu %u %u %u %u %u %u\n", static_cast<unsigned long long>(frame_count()), n,
+-                         static_cast<unsigned long long>(t[n * 2 + 1] > t[n * 2] ? t[n * 2 + 1] - t[n * 2] : 0), g_surface_width, g_surface_height, post::g_blit[0],
+-                         post::g_blit[1], post::g_blit[4], post::g_blit[7]);  // window size, picture size, blend of two fields, look
++                         static_cast<unsigned long long>(t[timed * 2 - 1] > t[n * 2] ? t[timed * 2 - 1] - t[n * 2] : 0), g_surface_width, g_surface_height, post::g_blit[0],
++                         post::g_blit[1], post::g_blit[4], ps2::video_options());  // window size, picture size, blend of two fields, look
+         wgpuBufferUnmap(g_profile_read);
+     }
+-    if (present_view) blit_check();
++    if (present_view) blit_check(), look_bench();
+     g_commands.clear();
+     g_command_info.clear();
+     ++g_serial;
+@@ -3926,13 +4070,15 @@ void submit(WGPUTextureView present_view = nullptr) {
+         wgpuCommandEncoderResolveQuerySet(enc, g_queries, 0, 2, g_query_resolve, 0);
+         wgpuCommandEncoderCopyBufferToBuffer(enc, g_query_resolve, 0, g_query_read, 0, 16);
+     }
++    WGPUCommandEncoder tail = nullptr;
+     if (present_view) {
+         wt::Scope s(wt::kRenderPass);
+-        encode_present(enc, present_view, nullptr);
++        tail = encode_picture(enc, present_view, nullptr, ps2::video_options());
+     }
+     if (async) {
+         post::Job &j = post::slot();
+         j.enc = enc;
++        j.tail = tail;
+         j.measure = measure;
+         j.data = g_data;
+         j.params = g_params;
+@@ -3975,6 +4121,7 @@ void submit(WGPUTextureView present_view = nullptr) {
+         wgpuCommandBufferRelease(cmd);
+         wgpuCommandEncoderRelease(enc);
+     }
++    if (tail) submit_tail(tail);
+     if (wt::g_on) --wt::g_calls[wt::kSubmit];
+     if (g_live) hw::live_submitted();
+     hw::memlog_tick(g_instance, g_queue, frame_count());  // PS2_GPU_HW_MEMLOG=<n>
+@@ -4982,8 +5129,14 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
+     };
+     dcb.userdata1 = &g_device;
+     dcb.userdata2 = &device_done;
++#ifdef __APPLE__
++    upscale::metalfx_watch_queue(true);
++#endif
+     wgpuAdapterRequestDevice(adapter, &dd, dcb);
+     while (!device_done) pump();
++#ifdef __APPLE__
++    upscale::metalfx_watch_queue(false);
++#endif
+     if (!g_device) {
+         std::fprintf(stderr, "[gpu] no device on %s\n", name);
+         return give_up();
+@@ -6383,6 +6536,7 @@ bool attach_surface(const SurfaceTarget &target) {
+         std::fprintf(stderr, "[gpu] blit check against %s (%zu bytes)%s\n", path.c_str(), ref_text.size(), g_blit_ref ? "" : ": not made");
+     }
+     wgpuPipelineLayoutRelease(pipeline_layout);
++    upscale::reset();
+     g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+     WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+     be[0].binding = 0;
+@@ -6610,6 +6764,7 @@ void set_scale(std::uint32_t new_scale) {
+     }
+ 
+     rebuild_group();
++    upscale::reset();
+     if (g_blit_layout && g_blit_params) {
+         if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+         WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+@@ -6653,8 +6808,9 @@ void set_scale(std::uint32_t new_scale) {
+         const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+         const float aspect = wide::aspect(g_options.widescreen);
+         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+-        const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
++        const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options(ps2::video_options())};
+         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
++        std::memcpy(post::g_blit, blit, sizeof blit);
+         ++g_field;
+         g_have_previous = true;
+         submit();
+@@ -6750,7 +6906,7 @@ bool present(const DisplaySource &src) {
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+     const float aspect = wide::aspect(g_options.widescreen);
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
++    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options(ps2::video_options())};
+     post::drain();  // the last picture is presented before this one's acquire
+     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
+     post::g_blit_pending = true;
+@@ -6950,8 +7106,9 @@ bool present_again() {
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+     const float aspect = wide::aspect(g_options.widescreen);
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+-    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
++    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options(ps2::video_options())};
+     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
++    std::memcpy(post::g_blit + 5, tail, sizeof tail);
+     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+     wgpuSurfaceGetCurrentTexture(g_surface, &st);
+     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+diff --git a/runtime/src/gs/gpu/metalfx.mm b/runtime/src/gs/gpu/metalfx.mm
+new file mode 100644
+index 0000000..7a2fa3e
+--- /dev/null
++++ b/runtime/src/gs/gpu/metalfx.mm
+@@ -0,0 +1,105 @@
++// MetalFX's spatial scaler for the picture look "metalfx" (upscale.cpp). Compiled as Objective-C++ with ARC, on macOS only.
++#include "upscale.hpp"
++
++#include <cstdio>
++
++#if __has_include(<MetalFX/MetalFX.h>)
++#import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
++#import <objc/runtime.h>
++
++namespace ps2::gs::gpu::upscale {
++namespace {
++API_AVAILABLE(macos(13.0)) id<MTLFXSpatialScaler> g_scaler;
++Method g_make_queue = nullptr;
++IMP g_make_queue_original = nullptr;
++id<MTLCommandQueue> g_queue = nil;
++int g_queues_made = 0;
++
++typedef id (*MakeQueue)(id, SEL, NSUInteger) NS_RETURNS_RETAINED;
++
++id noting_make_queue(id self, SEL name, NSUInteger count) __attribute__((ns_returns_retained)) {
++    id queue = reinterpret_cast<MakeQueue>(g_make_queue_original)(self, name, count);
++    g_queue = queue;
++    ++g_queues_made;
++    return queue;
++}
++}  // namespace
++
++void metalfx_watch_queue(bool on) {
++    if (on && !g_make_queue) {
++        id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
++        g_make_queue = metal ? class_getInstanceMethod(object_getClass(metal), @selector(newCommandQueueWithMaxCommandBufferCount:)) : nullptr;
++        if (g_make_queue) g_make_queue_original = method_setImplementation(g_make_queue, reinterpret_cast<IMP>(noting_make_queue));
++    } else if (!on && g_make_queue) {
++        method_setImplementation(g_make_queue, g_make_queue_original);
++        g_make_queue = nullptr;
++    }
++}
++
++void *metalfx_queue(void *device) {
++    if (g_queues_made == 1 && device && g_queue.device == (__bridge id<MTLDevice>)device) return (__bridge void *)g_queue;
++    std::fprintf(stderr, "[video] MetalFX: wgpu's Metal queue is not known (%d noted)\n", g_queues_made);
++    return nullptr;
++}
++
++bool metalfx_make(void *device, std::uint32_t width, std::uint32_t height, std::uint32_t out_width, std::uint32_t out_height) {
++    if (@available(macOS 13.0, *)) {
++        id<MTLDevice> metal = (__bridge id<MTLDevice>)device;
++        g_scaler = nil;
++        if (!metal || ![MTLFXSpatialScalerDescriptor supportsDevice:metal]) {
++            std::fprintf(stderr, "[video] MetalFX: %s\n", metal ? "this graphics chip has no spatial scaler" : "wgpu gave no Metal device");
++            return false;
++        }
++        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
++        d.colorTextureFormat = MTLPixelFormatRGBA8Unorm;
++        d.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
++        d.inputWidth = width;
++        d.inputHeight = height;
++        d.outputWidth = out_width;
++        d.outputHeight = out_height;
++        d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++        g_scaler = [d newSpatialScalerWithDevice:metal];
++        if (!g_scaler) std::fprintf(stderr, "[video] MetalFX: no scaler for %u x %u to %u x %u\n", width, height, out_width, out_height);
++        return g_scaler != nil;
++    }
++    return false;
++}
++
++bool metalfx_accepts(void *color, void *output) {
++    if (@available(macOS 13.0, *)) {
++        id<MTLTexture> in = (__bridge id<MTLTexture>)color, out = (__bridge id<MTLTexture>)output;
++        if (!g_scaler || !in || !out) return false;
++        const bool fits = (in.usage & g_scaler.colorTextureUsage) == g_scaler.colorTextureUsage && (out.usage & g_scaler.outputTextureUsage) == g_scaler.outputTextureUsage
++            && out.storageMode == MTLStorageModePrivate;
++        if (!fits)
++            std::fprintf(stderr, "[video] MetalFX: texture usage in 0x%lx (needs 0x%lx), out 0x%lx (needs 0x%lx), out storage %lu\n", (unsigned long)in.usage,
++                         (unsigned long)g_scaler.colorTextureUsage, (unsigned long)out.usage, (unsigned long)g_scaler.outputTextureUsage, (unsigned long)out.storageMode);
++        return fits;
++    }
++    return false;
++}
++
++void metalfx_encode(void *queue, void *color, void *output) {
++    if (@available(macOS 13.0, *)) {
++        @autoreleasepool {
++            id<MTLCommandBuffer> buffer = [(__bridge id<MTLCommandQueue>)queue commandBuffer];
++            g_scaler.colorTexture = (__bridge id<MTLTexture>)color;
++            g_scaler.outputTexture = (__bridge id<MTLTexture>)output;
++            g_scaler.inputContentWidth = g_scaler.inputWidth;
++            g_scaler.inputContentHeight = g_scaler.inputHeight;
++            [g_scaler encodeToCommandBuffer:buffer];
++            [buffer commit];
++        }
++    }
++}
++}  // namespace ps2::gs::gpu::upscale
++#else  // an SDK without MetalFX
++namespace ps2::gs::gpu::upscale {
++void metalfx_watch_queue(bool) {}
++void *metalfx_queue(void *) { return nullptr; }
++bool metalfx_make(void *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
++bool metalfx_accepts(void *, void *) { return false; }
++void metalfx_encode(void *, void *, void *) {}
++}  // namespace ps2::gs::gpu::upscale
++#endif
+diff --git a/runtime/src/gs/gpu/upscale.cpp b/runtime/src/gs/gpu/upscale.cpp
+new file mode 100644
+index 0000000..d764f64
+--- /dev/null
++++ b/runtime/src/gs/gpu/upscale.cpp
+@@ -0,0 +1,245 @@
++#include "upscale.hpp"
++
++#ifndef __EMSCRIPTEN__
++#include <webgpu/wgpu.h>
++#endif
++
++#include <cstdio>
++#include <cstring>
++
++extern const char kUpscaleShader[];
++
++namespace ps2::gs::gpu::upscale {
++namespace {
++
++struct Size {
++    std::uint32_t width = 0, height = 0, out_width = 0, out_height = 0;
++    bool operator==(const Size &) const = default;
++};
++
++Context g_c{};
++WGPUBindGroupLayout g_first_layout = nullptr, g_final_layout = nullptr;
++WGPURenderPipeline g_easu = nullptr, g_source = nullptr, g_rcas = nullptr, g_copy = nullptr;
++WGPUBindGroup g_first_group = nullptr, g_final_group = nullptr;
++WGPUTexture g_picture = nullptr, g_enlarged = nullptr;  // g_picture: MetalFX's input
++WGPUTextureView g_picture_view = nullptr, g_enlarged_view = nullptr;
++Size g_size, g_fx_size;  // of g_enlarged, and of the last try to make a MetalFX scaler
++bool g_fx_ready = false;
++#ifdef __APPLE__
++void *g_fx_queue = nullptr, *g_fx_in = nullptr, *g_fx_out = nullptr;
++#endif
++
++WGPUStringView text(const char *s) { return WGPUStringView{s, std::strlen(s)}; }
++
++template <class T> void drop(T &handle, void (*release)(T)) {
++    if (handle) release(handle);
++    handle = nullptr;
++}
++
++void drop_textures() {
++    drop(g_final_group, wgpuBindGroupRelease);
++    drop(g_picture_view, wgpuTextureViewRelease);
++    drop(g_enlarged_view, wgpuTextureViewRelease);
++    drop(g_picture, wgpuTextureRelease);
++    drop(g_enlarged, wgpuTextureRelease);
++    g_size = g_fx_size = {};
++    g_fx_ready = false;
++}
++
++WGPURenderPipeline make_pipeline(WGPUShaderModule module, WGPUBindGroupLayout layout, const char *vertex, const char *entry, WGPUTextureFormat format) {
++    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
++    pld.bindGroupLayoutCount = 1;
++    pld.bindGroupLayouts = &layout;
++    WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(g_c.device, &pld);
++    WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
++    color.format = format;
++    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
++    fragment.module = module;
++    fragment.entryPoint = text(entry);
++    fragment.targetCount = 1;
++    fragment.targets = &color;
++    WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
++    rd.layout = pipeline_layout;
++    rd.vertex.module = module;
++    rd.vertex.entryPoint = text(vertex);
++    rd.fragment = &fragment;
++    WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(g_c.device, &rd);
++    wgpuPipelineLayoutRelease(pipeline_layout);
++    return pipeline;
++}
++
++bool make_pipelines() {
++    if (g_easu) return true;
++    WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
++    source.code = text(kUpscaleShader);
++    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
++    md.nextInChain = &source.chain;
++    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_c.device, &md);
++    WGPUBindGroupLayoutEntry first[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
++    first[0].binding = 0;
++    first[0].visibility = WGPUShaderStage_Fragment;
++    first[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
++    first[1].binding = 1;
++    first[1].visibility = WGPUShaderStage_Fragment;
++    first[1].buffer.type = WGPUBufferBindingType_Uniform;
++    WGPUBindGroupLayoutEntry final = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
++    final.binding = 2;
++    final.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
++    final.texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
++    final.texture.viewDimension = WGPUTextureViewDimension_2D;
++    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
++    ld.entryCount = 2;
++    ld.entries = first;
++    g_first_layout = wgpuDeviceCreateBindGroupLayout(g_c.device, &ld);
++    ld.entryCount = 1;
++    ld.entries = &final;
++    g_final_layout = wgpuDeviceCreateBindGroupLayout(g_c.device, &ld);
++    g_easu = make_pipeline(module, g_first_layout, "vs", "fs_easu", WGPUTextureFormat_RGBA8Unorm);
++    g_source = make_pipeline(module, g_first_layout, "vs", "fs_source", WGPUTextureFormat_RGBA8Unorm);
++    g_rcas = make_pipeline(module, g_final_layout, "vs_final", "fs_rcas", g_c.surface_format);
++    g_copy = make_pipeline(module, g_final_layout, "vs_final", "fs_copy", g_c.surface_format);
++    wgpuShaderModuleRelease(module);
++    return g_easu && g_source && g_rcas && g_copy;
++}
++
++WGPUTexture make_texture(std::uint32_t width, std::uint32_t height) {
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.size = {width, height, 1};
++    td.format = WGPUTextureFormat_RGBA8Unorm;
++    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding;
++    return wgpuDeviceCreateTexture(g_c.device, &td);
++}
++
++void draw(WGPUCommandEncoder enc, WGPUTextureView view, WGPURenderPipeline pipeline, const WGPUPassTimestampWrites *timestamps) {
++    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++    color.view = view;
++    color.loadOp = WGPULoadOp_Clear;
++    color.storeOp = WGPUStoreOp_Store;
++    color.clearValue = WGPUColor{0.0, 0.0, 0.0, 1.0};
++    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++    rd.colorAttachmentCount = 1;
++    rd.colorAttachments = &color;
++    rd.timestampWrites = timestamps;
++    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
++    if (pipeline) {
++        wgpuRenderPassEncoderSetPipeline(rp, pipeline);
++        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_first_group, 0, nullptr);
++        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
++    }
++    wgpuRenderPassEncoderEnd(rp);
++    wgpuRenderPassEncoderRelease(rp);
++}
++
++bool prepare_metalfx() {
++#ifdef __APPLE__
++    if (g_fx_size == g_size) return g_fx_ready;  // one try per size
++    g_fx_size = g_size;
++    g_fx_ready = false;
++    drop(g_picture_view, wgpuTextureViewRelease);
++    drop(g_picture, wgpuTextureRelease);
++    void *const device = wgpuDeviceGetNativeMetalDevice(g_c.device);
++    g_fx_queue = wgpuQueueGetNativeMetalCommandQueue(g_c.queue);
++    if (!g_fx_queue) g_fx_queue = metalfx_queue(device);
++    if (g_fx_queue && metalfx_make(device, g_size.width, g_size.height, g_size.out_width, g_size.out_height)) {
++        g_picture = make_texture(g_size.width, g_size.height);
++        g_picture_view = g_picture ? wgpuTextureCreateView(g_picture, nullptr) : nullptr;
++        g_fx_in = g_picture ? wgpuTextureGetNativeMetalTexture(g_picture) : nullptr;
++        g_fx_out = wgpuTextureGetNativeMetalTexture(g_enlarged);
++        g_fx_ready = g_picture_view && metalfx_accepts(g_fx_in, g_fx_out);
++    }
++    if (g_fx_ready) {
++        // wgpu does not see MetalFX write the texture and would clear it before its first read: draw into it once, so it counts as written
++        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_c.device, nullptr);
++        draw(enc, g_enlarged_view, nullptr, nullptr);
++        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
++        wgpuQueueSubmit(g_c.queue, 1, &cmd);
++        wgpuCommandBufferRelease(cmd);
++        wgpuCommandEncoderRelease(enc);
++    }
++    return g_fx_ready;
++#else
++    return false;
++#endif
++}
++
++const char *name(Kind kind) { return kind == Kind::metalfx ? "MetalFX spatial" : kind == Kind::fsr1 ? "FSR 1" : "none (sharp_edges)"; }
++
++}  // namespace
++
++Kind prepare(const Context &c, std::uint32_t look, std::uint32_t width, std::uint32_t height, std::uint32_t out_width, std::uint32_t out_height) {
++    if (look != kFsr1Look && look != kMetalFxLook) return Kind::none;
++    g_c = c;
++    const Size size{width, height, out_width, out_height};
++    const bool enlarges = width && height && out_width >= width && out_height >= height && (out_width > width || out_height > height);
++    Kind kind = Kind::none;
++    if (enlarges && make_pipelines()) {
++        if (!(size == g_size)) {
++            drop_textures();
++            g_enlarged = make_texture(out_width, out_height);
++            g_enlarged_view = g_enlarged ? wgpuTextureCreateView(g_enlarged, nullptr) : nullptr;
++            g_size = size;
++        }
++        if (!g_first_group) {
++            WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
++            be[0].binding = 0;
++            be[0].buffer = c.scratch;
++            be[0].size = WGPU_WHOLE_SIZE;
++            be[1].binding = 1;
++            be[1].buffer = c.params;
++            be[1].size = 32;
++            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++            bd.layout = g_first_layout;
++            bd.entryCount = 2;
++            bd.entries = be;
++            g_first_group = wgpuDeviceCreateBindGroup(c.device, &bd);
++        }
++        if (!g_final_group && g_enlarged_view) {
++            WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
++            be.binding = 2;
++            be.textureView = g_enlarged_view;
++            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++            bd.layout = g_final_layout;
++            bd.entryCount = 1;
++            bd.entries = &be;
++            g_final_group = wgpuDeviceCreateBindGroup(c.device, &bd);
++        }
++        if (g_first_group && g_final_group) kind = look == kMetalFxLook && prepare_metalfx() ? Kind::metalfx : Kind::fsr1;
++    }
++    static std::uint32_t said_look = 0;
++    static Kind said = Kind::none;
++    static Size said_size;
++    static unsigned lines = 0;
++    if ((look != said_look || kind != said || !(size == said_size)) && lines < 50) {
++        ++lines;
++        said_look = look, said = kind, said_size = size;
++        std::fprintf(stderr, "[video] upscaler for look %u: %s, %u x %u to %u x %u\n", look, name(kind), width, height, out_width, out_height);
++    }
++    return kind;
++}
++
++void encode_first(WGPUCommandEncoder enc, Kind kind, const WGPUPassTimestampWrites *timestamps) {
++    if (kind == Kind::fsr1) draw(enc, g_enlarged_view, g_easu, timestamps);
++    else if (kind == Kind::metalfx) draw(enc, g_picture_view, g_source, timestamps);
++}
++
++void run_metalfx() {
++#ifdef __APPLE__
++    metalfx_encode(g_fx_queue, g_fx_in, g_fx_out);
++#endif
++}
++
++WGPURenderPipeline final_pipeline(Kind kind) { return kind == Kind::fsr1 ? g_rcas : g_copy; }
++WGPUBindGroup final_group(Kind) { return g_final_group; }
++
++void reset() {
++    drop_textures();
++    drop(g_first_group, wgpuBindGroupRelease);
++    drop(g_easu, wgpuRenderPipelineRelease);
++    drop(g_source, wgpuRenderPipelineRelease);
++    drop(g_rcas, wgpuRenderPipelineRelease);
++    drop(g_copy, wgpuRenderPipelineRelease);
++    drop(g_first_layout, wgpuBindGroupLayoutRelease);
++    drop(g_final_layout, wgpuBindGroupLayoutRelease);
++}
++
++}  // namespace ps2::gs::gpu::upscale
+diff --git a/runtime/src/gs/gpu/upscale.hpp b/runtime/src/gs/gpu/upscale.hpp
+new file mode 100644
+index 0000000..81563eb
+--- /dev/null
++++ b/runtime/src/gs/gpu/upscale.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++// The two picture looks that enlarge the picture in two steps: FSR 1 (every platform) and MetalFX spatial (macOS 13 or newer).
++// Step 1 draws the picture into a texture of its size in the window, step 2 draws that texture 1:1 into the window's texture.
++#include <webgpu/webgpu.h>
++
++#include <cstdint>
++
++namespace ps2::gs::gpu::upscale {
++
++constexpr std::uint32_t kFsr1Look = 6, kMetalFxLook = 7, kFallbackLook = 5;  // the looks' numbers (keymap::look_word); 5 = sharp_edges
++
++enum class Kind { none, fsr1, metalfx };
++
++struct Context {
++    WGPUDevice device;
++    WGPUQueue queue;
++    WGPUTextureFormat surface_format;
++    WGPUBuffer scratch, params;  // the picture's words and blit.wgsl's parameters
++};
++
++// Makes what `look` needs for this picture and window size and says what will run: MetalFX falls back to FSR 1, and none means that
++// blit.wgsl draws the picture (another look, a picture that is not enlarged, a texture that could not be made).
++Kind prepare(const Context &c, std::uint32_t look, std::uint32_t width, std::uint32_t height, std::uint32_t out_width, std::uint32_t out_height);
++void encode_first(WGPUCommandEncoder enc, Kind kind, const WGPUPassTimestampWrites *timestamps);
++// MetalFX runs in a command buffer of its own: after the submit of encode_first's encoder and before the submit of step 2's.
++void run_metalfx();
++WGPURenderPipeline final_pipeline(Kind kind);
++WGPUBindGroup final_group(Kind kind);
++void reset();  // the device's buffers or the window's format changed
++
++// metalfx.mm (macOS only)
++// The Metal queue wgpu submits to, which MetalFX's command buffer has to go through to keep its place between wgpu's own. This
++// wgpu-native (29.0.1.1) declares wgpuQueueGetNativeMetalCommandQueue but returns null, so the queue is noted while wgpu creates it:
++// metalfx_watch_queue(true) before the device is requested, (false) after. metalfx_queue is null unless exactly one was made for `device`.
++void metalfx_watch_queue(bool on);
++void *metalfx_queue(void *device);
++bool metalfx_make(void *device, std::uint32_t width, std::uint32_t height, std::uint32_t out_width, std::uint32_t out_height);
++bool metalfx_accepts(void *color, void *output);  // the textures have the usages the scaler asks for
++void metalfx_encode(void *queue, void *color, void *output);
++
++}  // namespace ps2::gs::gpu::upscale
+diff --git a/runtime/src/gs/gpu/upscale.wgsl b/runtime/src/gs/gpu/upscale.wgsl
+new file mode 100644
+index 0000000..4cfe893
+--- /dev/null
++++ b/runtime/src/gs/gpu/upscale.wgsl
+@@ -0,0 +1,192 @@
++// The two-step picture looks (upscale.cpp): the picture is first enlarged into a texture of its size in the window, then drawn 1:1.
++//
++// fs_easu and fs_rcas are a WGSL port of AMD FidelityFX Super Resolution 1.0 (ffx_fsr1.h, FsrEasuF and FsrRcasF), changed to read
++// the picture from the scratch buffer and to use exact reciprocals. That code is:
++//
++// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
++// (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
++// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
++// so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
++// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
++// WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++struct Blit {  // as in blit.wgsl
++    width: u32,
++    height: u32,
++    current: u32,
++    previous: u32,
++    blend: u32,
++    out_width: u32,
++    out_height: u32,
++    options: u32,
++}
++
++@group(0) @binding(0) var<storage, read> pixels: array<u32>;
++@group(0) @binding(1) var<uniform> blit: Blit;
++@group(0) @binding(2) var enlarged: texture_2d<f32>;  // the second step only: the first step's result
++
++// 0 is AMD's strongest sharpening, each step up halves it; 0.2 is what their documentation recommends.
++const RCAS_STOPS: f32 = 0.2;
++const RCAS_LIMIT: f32 = 0.25 - 1.0 / 16.0;
++
++@vertex
++fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
++    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++}
++
++fn source(x: i32, y: i32) -> vec3<f32> {
++    let cx = u32(clamp(x, 0, i32(blit.width) - 1));
++    let cy = u32(clamp(y, 0, i32(blit.height) - 1));
++    let at = cy * blit.width + cx;
++    var c = unpack4x8unorm(pixels[blit.current + at]).rgb;
++    if (blit.blend != 0u) { c = (c + unpack4x8unorm(pixels[blit.previous + at]).rgb) * 0.5; }
++    return c;
++}
++
++// The picture as it is, into a texture (what MetalFX reads).
++@fragment
++fn fs_source(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
++    return vec4<f32>(source(i32(position.x), i32(position.y)), 1.0);
++}
++
++fn luma2(c: vec3<f32>) -> f32 { return c.b * 0.5 + (c.r * 0.5 + c.g); }  // brightness times two
++
++// Direction (xy) and length (z) of the edge at c from its four neighbours, weighted by w.
++//    a
++//  b c d
++//    e
++fn easu_set(w: f32, a: f32, b: f32, c: f32, d: f32, e: f32) -> vec3<f32> {
++    let dir = vec2<f32>(d - b, e - a);
++    let most = vec2<f32>(max(abs(d - c), abs(c - b)), max(abs(e - c), abs(c - a)));
++    let len = clamp(abs(dir) / max(most, vec2<f32>(1.0e-5)), vec2<f32>(0.0), vec2<f32>(1.0));
++    return vec3<f32>(dir, dot(len, len)) * w;
++}
++
++// One tap: colour times weight, and the weight.
++fn easu_tap(off: vec2<f32>, dir: vec2<f32>, len: vec2<f32>, lob: f32, clp: f32, c: vec3<f32>) -> vec4<f32> {
++    let v = vec2<f32>(dot(off, dir), dot(off, vec2<f32>(-dir.y, dir.x))) * len;
++    let d2 = min(dot(v, v), clp);
++    var wb = 0.4 * d2 - 1.0;
++    var wa = lob * d2 - 1.0;
++    wb = wb * wb;
++    wa = wa * wa;
++    let w = (1.5625 * wb - 0.5625) * wa;
++    return vec4<f32>(c * w, w);
++}
++
++@fragment
++fn fs_easu(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
++    let ratio = vec2<f32>(f32(blit.width), f32(blit.height)) / vec2<f32>(f32(blit.out_width), f32(blit.out_height));
++    let at = position.xy * ratio - 0.5;
++    let base = floor(at);
++    let p = at - base;
++    let x = i32(base.x);
++    let y = i32(base.y);
++    //    b c
++    //  e f g h
++    //  i j k l
++    //    n o
++    let b = source(x, y - 1);
++    let c = source(x + 1, y - 1);
++    let e = source(x - 1, y);
++    let f = source(x, y);
++    let g = source(x + 1, y);
++    let h = source(x + 2, y);
++    let i = source(x - 1, y + 1);
++    let j = source(x, y + 1);
++    let k = source(x + 1, y + 1);
++    let l = source(x + 2, y + 1);
++    let n = source(x, y + 2);
++    let o = source(x + 1, y + 2);
++    let lb = luma2(b);
++    let lc = luma2(c);
++    let le = luma2(e);
++    let lf = luma2(f);
++    let lg = luma2(g);
++    let lh = luma2(h);
++    let li = luma2(i);
++    let lj = luma2(j);
++    let lk = luma2(k);
++    let ll = luma2(l);
++    let ln = luma2(n);
++    let lo = luma2(o);
++    let edge = easu_set((1.0 - p.x) * (1.0 - p.y), lb, le, lf, lg, lj)
++             + easu_set(p.x * (1.0 - p.y), lc, lf, lg, lh, lk)
++             + easu_set((1.0 - p.x) * p.y, lf, li, lj, lk, ln)
++             + easu_set(p.x * p.y, lg, lj, lk, ll, lo);
++    let d2 = dot(edge.xy, edge.xy);
++    var dir = vec2<f32>(1.0, 0.0);
++    if (d2 >= 1.0 / 32768.0) { dir = edge.xy * inverseSqrt(d2); }
++    let len = edge.z * 0.5 * (edge.z * 0.5);
++    let stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
++    let len2 = vec2<f32>(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
++    let lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
++    let clp = 1.0 / lob;
++    var sum = easu_tap(vec2<f32>(0.0, -1.0) - p, dir, len2, lob, clp, b);
++    sum += easu_tap(vec2<f32>(1.0, -1.0) - p, dir, len2, lob, clp, c);
++    sum += easu_tap(vec2<f32>(-1.0, 1.0) - p, dir, len2, lob, clp, i);
++    sum += easu_tap(vec2<f32>(0.0, 1.0) - p, dir, len2, lob, clp, j);
++    sum += easu_tap(vec2<f32>(0.0, 0.0) - p, dir, len2, lob, clp, f);
++    sum += easu_tap(vec2<f32>(-1.0, 0.0) - p, dir, len2, lob, clp, e);
++    sum += easu_tap(vec2<f32>(1.0, 1.0) - p, dir, len2, lob, clp, k);
++    sum += easu_tap(vec2<f32>(2.0, 1.0) - p, dir, len2, lob, clp, l);
++    sum += easu_tap(vec2<f32>(2.0, 0.0) - p, dir, len2, lob, clp, h);
++    sum += easu_tap(vec2<f32>(1.0, 0.0) - p, dir, len2, lob, clp, g);
++    sum += easu_tap(vec2<f32>(1.0, 2.0) - p, dir, len2, lob, clp, o);
++    sum += easu_tap(vec2<f32>(0.0, 2.0) - p, dir, len2, lob, clp, n);
++    let low = min(min(f, g), min(j, k));
++    let high = max(max(f, g), max(j, k));
++    return vec4<f32>(clamp(sum.rgb / sum.a, low, high), 1.0);
++}
++
++// The place of this window pixel in the enlarged picture (it sits in the middle of the window).
++struct Final {
++    @builtin(position) position: vec4<f32>,
++    @location(0) at: vec2<f32>,
++}
++
++@vertex
++fn vs_final(@builtin(vertex_index) i: u32) -> Final {
++    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    var o: Final;
++    o.position = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++    o.at = vec2<f32>(p.x, 1.0 - p.y) * vec2<f32>(textureDimensions(enlarged));
++    return o;
++}
++
++fn result(x: i32, y: i32) -> vec3<f32> {
++    let size = vec2<i32>(textureDimensions(enlarged));
++    return textureLoad(enlarged, clamp(vec2<i32>(x, y), vec2<i32>(0), size - 1), 0).rgb;
++}
++
++@fragment
++fn fs_copy(in: Final) -> @location(0) vec4<f32> {
++    return vec4<f32>(result(i32(in.at.x), i32(in.at.y)), 1.0);
++}
++
++@fragment
++fn fs_rcas(in: Final) -> @location(0) vec4<f32> {
++    let x = i32(in.at.x);
++    let y = i32(in.at.y);
++    let b = result(x, y - 1);
++    let d = result(x - 1, y);
++    let e = result(x, y);
++    let f = result(x + 1, y);
++    let h = result(x, y + 1);
++    let low = min(min(b, d), min(f, h));
++    let high = max(max(b, d), max(f, h));
++    // (the small constants keep a black or white neighbourhood from dividing nothing by nothing)
++    let hit_min = min(low, e) / max(4.0 * high, vec3<f32>(1.0e-5));
++    let hit_max = (1.0 - max(high, e)) / min(4.0 * low - 4.0, vec3<f32>(-1.0e-5));
++    let lobes = max(-hit_min, hit_max);
++    let lobe = max(-RCAS_LIMIT, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * exp2(-RCAS_STOPS);
++    return vec4<f32>(clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
++}

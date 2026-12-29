@@ -12,6 +12,7 @@ param(
     [ValidateSet('1', '2', '3', '4', 'auto')][string]$RenderScale,
     [ValidateSet('classic', 'racing-triggers', 'wheel')][string]$ControllerLayout,
     [ValidatePattern('^[0-9]{3,4}x[0-9]{3,4}$')][string]$WindowSize,
+    [string]$NtscPnach,
     [int[]]$CaptureFrame,
     [string[]]$Press,
     [switch]$Direct,
@@ -35,6 +36,7 @@ $archive = if ($BackendArchive) { (Resolve-Path -LiteralPath $BackendArchive).Pa
 }
 $archiveHash = '4548F2B3354BB7CD10A42E93B1769AC4D21F69A1F22037F41A8B12A3C146DC4E'
 $discPath = (Resolve-Path -LiteralPath $Disc).Path
+$pnachPath = if ($NtscPnach) { (Resolve-Path -LiteralPath $NtscPnach).Path }
 if (![IO.File]::Exists($discPath) -or [IO.Path]::GetExtension($discPath) -ine '.iso') {
     throw 'Choose an extracted PS2 DVD ISO.'
 }
@@ -58,6 +60,16 @@ try {
     }
     $discHandle = [IO.File]::OpenRead($discPath)
     if ($Mode -eq 'Prepare') { Write-Output 'progress 0.05 Preparing the local tools' }
+    # Patches apply once to a fresh copy of the backend, in name order as on macOS. Later patches change the
+    # context of earlier ones, so a tree patched with a different set is replaced, not updated in place.
+    $patches = [string[]]@(Get-ChildItem -LiteralPath (Join-Path $root 'patches') -Filter '*.patch' | ForEach-Object Name)
+    [Array]::Sort($patches, [StringComparer]::Ordinal)
+    $patchKey = ($patches | ForEach-Object { "$_ " + (Get-FileHash -LiteralPath (Join-Path $root "patches/$_")).Hash }) -join "`n"
+    $patched = Join-Path $backend '.wrc-patched'
+    if (!$Direct -and (Test-Path -LiteralPath $backend) -and
+        (!(Test-Path -LiteralPath $patched -PathType Leaf) -or [IO.File]::ReadAllText($patched) -cne $patchKey)) {
+        Remove-Item -LiteralPath $backend -Recurse -Force
+    }
     $env:TEMP = [IO.Directory]::CreateDirectory((Join-Path $setup 'temp')).FullName
     $env:TMP = $env:TEMP
     if (!(Test-Path -LiteralPath (Join-Path $backend 'scripts/port.sh') -PathType Leaf)) {
@@ -91,146 +103,25 @@ try {
     $identity = $identityJson | ConvertFrom-Json
     $game = $identity.runner_slot
     Write-Host "WRC: Rally Evolved $($identity.serial) $($identity.version) ($($identity.video))"
+    if ($pnachPath -and $identity.serial -ne 'SCES-53247') {
+        throw 'The NTSC patch is for SCES-53247. This disc is a different edition.'
+    }
 
     $env:MSYSTEM = 'MINGW64'
     $env:PS2_JOBS = [string]$Jobs
     & $environment -Quiet -Keep 'MSYSTEM', 'PS2_JOBS', 'PS2_GS', 'PS2_GPU_BACKEND', 'PS2_EE_LIVE_BG', 'PS2_EE_INTERACTIVE', 'PS2_VU_LIVE_DRAIN', 'PS2_LANGUAGE',
         'PS2_SCALE', 'PS2_INTERP_RANGE', 'PS2_TILE_THREAD', 'PS2_GPU_SUBMIT_THREAD', 'PS2_GPU_LOW_POWER', 'PS2_PAD_PROFILE',
         'PS2_WHEEL_FFB', 'PS2_WHEEL_FFB_INVERT',
-        'PS2_GS_NATIVE32', 'PS2_GS_NATIVE_TRIANGLES', 'PS2_GS_DECODE_SPRITE', 'PS2_GS_TILE_BOUNDS'
+        'PS2_GS_NATIVE32', 'PS2_GS_NATIVE_TRIANGLES', 'PS2_GS_DECODE_SPRITE', 'PS2_GS_TILE_BOUNDS',
+        'PS2_ANISO', 'PS2_TEXFILTER', 'PS2_GENMIP', 'PS2_LOOK', 'PS2_HIDPI', 'PS2_FULL_DISPLAY', 'PS2_ADAPTIVE_QUALITY', 'PS2_GPU_HW'
     $env:GIT_CEILING_DIRECTORIES = $setup
     $git = Join-Path $toolchain 'mingit/cmd/git.exe'
-    foreach ($patchName in 'ps2-native-recomp-v0.0.5-windows-setup.patch', 'ps2-native-recomp-gif-path3.patch',
-        'ps2-native-recomp-gs-clut-history.patch', 'ps2-native-recomp-gs-clut-prefix.patch', 'ps2-native-recomp-gs-decode-locality.patch',
-        'ps2-native-recomp-gs-field-snapshot.patch', 'ps2-native-recomp-gs-native32.patch',
-        'ps2-native-recomp-iop-loader-stack.patch',
-        'ps2-native-recomp-iop-module-names.patch', 'ps2-native-recomp-iop-thread-start.patch', 'ps2-native-recomp-shadow-mask-filter.patch',
-        'ps2-native-recomp-shadow-receiver-depth.patch', 'ps2-native-recomp-track-runtime.patch',
-        'ps2-native-recomp-wrc-decoded-filter.patch', 'ps2-native-recomp-wrc-native-raster.patch', 'ps2-native-recomp-wrc-sprite-decode.patch',
-        'ps2-native-recomp-wrc-tile-bounds.patch', 'ps2-native-recomp-wrc-word-order.patch',
-        'ps2-native-recomp-vu1-setup-drain.patch', 'ps2-native-recomp-pad-pressure.patch',
-        'ps2-native-recomp-racing-triggers.patch', 'ps2-native-recomp-wheel.patch',
-        'ps2-native-recomp-wheel2-feedback.patch', 'ps2-native-recomp-wheel3-status.patch',
-        'ps2-native-recomp-windows-zip-times.patch', 'ps2-native-recomp-z-audio-stall.patch',
-        'ps2-native-recomp-z-audio-start.patch',
-        'ps2-native-recomp-z-audio-tempo.patch',
-        'ps2-native-recomp-z-audio-video-start.patch',
-        'ps2-native-recomp-z-frame-timer.patch',
-        'ps2-native-recomp-z-queue-memory.patch',
-        'ps2-native-recomp-z-render-extent.patch',
-        'ps2-native-recomp-z-capture-rgb.patch',
-        'ps2-native-recomp-z-card-write.patch', 'ps2-native-recomp-z-picture-filters.patch',
-        'ps2-native-recomp-z-sound-headroom.patch',
-        'ps2-native-recomp-z-log-exit.patch',
-        'ps2-native-recomp-z-queue-start.patch',
-        'ps2-native-recomp-z-startup-draw.patch',
-        'ps2-native-recomp-z-startup-arena.patch',
-        'ps2-native-recomp-z-readback-limit.patch',
-        'ps2-native-recomp-z-exact-gs-reads.patch',
-        'ps2-native-recomp-z-batch-base-sprites.patch',
-        'ps2-native-recomp-v0.0.5-gs-upload-cache-overlap.patch',
-        'ps2-native-recomp-z-intel-dx12-draw.patch',
-        'ps2-native-recomp-z-parallel-draw.patch',
-        'ps2-native-recomp-z-auto-scale.patch',
-        'ps2-native-recomp-z-sdl-auto-scale.patch',
-        'ps2-native-recomp-z-sustained-load.patch',
-        'ps2-native-recomp-z-sample-spans.patch',
-        'ps2-native-recomp-z-vram-scale.patch',
-        'ps2-native-recomp-z-ee-interactive.patch', 'ps2-native-recomp-z-headless-exit.patch',
-        'ps2-native-recomp-z-wrc-cache-only.patch',
-        'ps2-native-recomp-z-wrc-wide-camera.patch') {
-        if ($Direct) { break }
-        $patch = Join-Path $root "patches/$patchName"
-        $reverseOptions = @('--check', '--reverse', '--no-index')
-        if ($patchName -eq 'ps2-native-recomp-iop-loader-stack.patch') {
-            # The later thread-start patch changes the context around the loader's exit handlers.
-            $reverseOptions += '-C0'
-        }
-        if ($patchName -eq 'ps2-native-recomp-gs-native32.patch') {
-            # The shadow receiver patch changes the context after the specialized depth reads.
-            $reverseOptions += '-C0'
-        }
-        if ($patchName -eq 'ps2-native-recomp-shadow-receiver-depth.patch') {
-            # The triangle specialization changes the context before the shadow depth test.
-            $reverseOptions += '-C0'
-        }
-        # A reverse-check miss is expected on a clean install. Windows PowerShell
-        # represents Git's stderr as an error record even when it is redirected.
-        try {
-            $ErrorActionPreference = 'Continue'
-            & $git -C $backend apply @reverseOptions $patch 2>$null
-            $applied = $LASTEXITCODE -eq 0
-            # The SDL change replaces one condition in the original window hook.
-            # The wide camera extends the cache-only draw hook.
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-z-wrc-cache-only.patch') {
-                $widePatch = Join-Path $root 'patches/ps2-native-recomp-z-wrc-wide-camera.patch'
-                & $git -C $backend apply --check --reverse --no-index $widePatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-z-auto-scale.patch') {
-                $presentPatch = Join-Path $root 'patches/ps2-native-recomp-z-sdl-auto-scale.patch'
-                & $git -C $backend apply --check --reverse --no-index $presentPatch 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    & $git -C $backend apply --check --reverse --no-index '--exclude=host/window.cpp' $patch 2>$null
-                    $applied = $LASTEXITCODE -eq 0
-                }
-            }
-            # The tempo patch extends the stall guard on a reused backend.
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-z-audio-stall.patch') {
-                $tempoPatch = Join-Path $root 'patches/ps2-native-recomp-z-audio-tempo.patch'
-                & $git -C $backend apply --check --reverse --no-index $tempoPatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-            # The final headless exit patch extends only the host part of the VU drain.
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-vu1-setup-drain.patch') {
-                $exitPatch = Join-Path $root 'patches/ps2-native-recomp-z-headless-exit.patch'
-                & $git -C $backend apply @reverseOptions $exitPatch 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    & $git -C $backend apply @reverseOptions '--exclude=*host/main.cpp' $patch 2>$null
-                    $applied = $LASTEXITCODE -eq 0
-                }
-            }
-            # The status patch extends the USB host header after the initial install.
-            if (!$applied -and $patchName -in @('ps2-native-recomp-racing-triggers.patch', 'ps2-native-recomp-wheel.patch', 'ps2-native-recomp-wheel2-feedback.patch')) {
-                $statusPatch = Join-Path $root 'patches/ps2-native-recomp-wheel3-status.patch'
-                & $git -C $backend apply --check --reverse --no-index $statusPatch 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    $feedbackPatch = Join-Path $root 'patches/ps2-native-recomp-wheel2-feedback.patch'
-                    & $git -C $backend apply --check --reverse --no-index '--exclude=host/wheel_force.hpp' $feedbackPatch 2>$null
-                    $applied = $LASTEXITCODE -eq 0
-                }
-            }
-            # The USB extension changes the window hooks made by both pad patches.
-            if (!$applied -and $patchName -in @('ps2-native-recomp-racing-triggers.patch', 'ps2-native-recomp-wheel.patch')) {
-                $feedbackPatch = Join-Path $root 'patches/ps2-native-recomp-wheel2-feedback.patch'
-                & $git -C $backend apply --check --reverse --no-index $feedbackPatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-            # Wheel support extends the trigger mapping in poll_port.
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-racing-triggers.patch') {
-                $wheelPatch = Join-Path $root 'patches/ps2-native-recomp-wheel.patch'
-                & $git -C $backend apply --check --reverse --no-index $wheelPatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-gs-clut-history.patch') {
-                # The prefix patch replaces the workgroup history scan in this patch.
-                $prefixPatch = Join-Path $root 'patches/ps2-native-recomp-gs-clut-prefix.patch'
-                & $git -C $backend apply @reverseOptions $prefixPatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-            if (!$applied -and $patchName -eq 'ps2-native-recomp-gs-native32.patch') {
-                # The triangle specialization extends the earlier native-scale pipeline.
-                $rasterPatch = Join-Path $root 'patches/ps2-native-recomp-wrc-native-raster.patch'
-                & $git -C $backend apply --check --reverse --no-index $rasterPatch 2>$null
-                $applied = $LASTEXITCODE -eq 0
-            }
-        } finally {
-            $ErrorActionPreference = 'Stop'
-        }
-        if (!$applied) {
-            & $git -C $backend apply --no-index $patch
+    if (!$Direct -and !(Test-Path -LiteralPath $patched -PathType Leaf)) {
+        foreach ($patchName in $patches) {
+            & $git -C $backend apply --no-index (Join-Path $root "patches/$patchName")
             if ($LASTEXITCODE) { throw "Could not apply $patchName to the pinned backend." }
         }
+        [IO.File]::WriteAllText($patched, $patchKey)
     }
 
     $runnerDirectory = Join-Path $backend "build/native-$game"
@@ -255,12 +146,30 @@ try {
     if (!$DataDirectory) { $DataDirectory = Join-Path $local 'player' }
     $player = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($DataDirectory)).FullName
     $runtime = Join-Path $player "cache/$backendRevision/$game"
+    # The game's own NTSC mode, from the [NTSC] section of the player's PCSX2 patch file. It translates
+    # different code than PAL, so it gets its own cache and memory card.
+    $ntsc = $null
+    if ($pnachPath) {
+        $ntscJson = & $python -B -I (Join-Path $PSScriptRoot 'Pnach-Runtime.py') $pnachPath --install $player `
+            --serial $identity.serial --backend $backend --slot $game --program $identity.program
+        if ($LASTEXITCODE) { throw 'The NTSC patch file cannot be used. See the message above.' }
+        $ntsc = $ntscJson | ConvertFrom-Json
+    }
+    $palRuntime = $runtime
+    if ($ntsc) { $runtime = "$runtime-ntsc-$($ntsc.key)" }
     $compiler = Join-Path $toolchain 'llvm-mingw/bin/clang++.exe'
     $readyMessage = 'progress 1.0 Ready to play'
     if (!$Direct) {
         $warmOptions = @('--disc', $discPath, '--runner', $runner, '--compiler', $compiler,
             '--cache', $runtime, '--serial', $identity.serial, '--version', $identity.version)
         if ($Mode -eq 'Prepare') { $warmOptions += '--progress' }
+        if ($ntsc) {
+            # The NTSC cache starts from the PAL one: prepare that first. It returns at once when complete.
+            $palOptions = $warmOptions.Clone()
+            $palOptions[[Array]::IndexOf($palOptions, '--cache') + 1] = $palRuntime
+            & $python -B -I (Join-Path $PSScriptRoot 'Warm-Stage.py') @palOptions
+            $warmOptions += '--ntsc-patches', $ntsc.list, '--seed-cache', $palRuntime
+        }
         & $python -B -I (Join-Path $PSScriptRoot 'Warm-Stage.py') @warmOptions
         if ($LASTEXITCODE) {
             $readyMessage = 'progress 1.0 Setup complete. Cache preparation failed. First launch will compile during play.'
@@ -315,12 +224,36 @@ try {
     }
     if ($WindowSize) { $env:PS2_WINDOW_SIZE = $WindowSize }
     if ($WideCamera) { $env:PS2_WIDE_CAMERA = "1" }
+    if ($ntsc) {
+        # As MacRun does: show the whole 512 line picture, and compile the code only this mode reaches
+        # while the game waits.
+        if (!$env:PS2_FULL_DISPLAY) { $env:PS2_FULL_DISPLAY = '1' }
+        $env:PS2_EE_CXX = $compiler
+        $env:PS2_EE_INTERACTIVE = '0'
+        $env:PS2_EE_LIVE_REPEATED_INTERPRET = '0'
+        if (!$RenderScale -or $RenderScale -eq '1') {
+            if ($null -eq $env:PS2_TILE_THREAD) { $env:PS2_TILE_THREAD = '1' }
+            if ($null -eq $env:PS2_GPU_SUBMIT_THREAD) { $env:PS2_GPU_SUBMIT_THREAD = '1' }
+        }
+    }
     $runnerArgs = @('--disc', $discUnix, '--game-dir', $player, '--no-record')
     if (!$Headless) { $runnerArgs += '--window' }
     if ($Fullscreen) { $runnerArgs += '--fullscreen' }
     if ($Widescreen -or $WideCamera) { $runnerArgs += '--widescreen' }
-    $runnerArgs += if ($identity.video -eq 'PAL') { '--pal' } else { '--ntsc' }
-    if (!$NoSave) { $runnerArgs += '--memcard', (Join-Path $player ("wrc-" + $identity.serial.ToLowerInvariant() + '.ps2')) }
+    $runnerArgs += if ($identity.video -eq 'PAL' -and !$ntsc) { '--pal' } else { '--ntsc' }
+    if ($ntsc) { $runnerArgs += '--patches', $ntsc.list }
+    if (!$NoSave) {
+        $card = Join-Path $player ("wrc-" + $identity.serial.ToLowerInvariant() + '.ps2')
+        if ($ntsc) {
+            # NTSC mode starts from a copy of the PAL card and never writes the PAL card itself.
+            $ntscCard = Join-Path $player ("wrc-" + $identity.serial.ToLowerInvariant() + '-ntsc.ps2')
+            if (!(Test-Path -LiteralPath $ntscCard) -and (Test-Path -LiteralPath $card)) {
+                Copy-Item -LiteralPath $card -Destination $ntscCard
+            }
+            $card = $ntscCard
+        }
+        $runnerArgs += '--memcard', $card
+    }
     if ($FrameLimit) { $runnerArgs += '--frames', $FrameLimit.ToString() }
     if ($CaptureFrame) {
         $frames = [IO.Directory]::CreateDirectory((Join-Path $player 'frames')).FullName

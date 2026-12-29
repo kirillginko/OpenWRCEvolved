@@ -27,7 +27,8 @@ internal static class WrcRecomp
         "              [--presentation standard|sdl] [--vsync auto|on|off]\n" +
         "              [--window-size WIDTHxHEIGHT] [--render-scale 1..4|auto]\n" +
         "              [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]\n" +
-        "              [--frame-limit N] [--headless] [--no-save]\n\n" +
+        "              [--frame-limit N] [--headless] [--no-save]\n" +
+        "              [--ntsc-pnach PATH]  60 Hz, from your PCSX2 patch file (experimental)\n\n" +
         "Choose a retail PlayStation 2 ISO. The launcher builds the runner locally.\n" +
         "Use --version to print the launcher version.";
 
@@ -199,6 +200,12 @@ internal static class WrcRecomp
                     AddOption(options, "-ControllerLayout", layout);
                     break;
                 case "--window-size": AddOption(options, "-WindowSize", Value(args, ref i)); break;
+                case "--ntsc-pnach":
+                    string pnach = Path.GetFullPath(Value(args, ref i));
+                    if (!File.Exists(pnach))
+                        throw new ArgumentException("Choose a readable PCSX2 patch file (.pnach) for --ntsc-pnach.");
+                    AddOption(options, "-NtscPnach", pnach);
+                    break;
                 default:
                     if (args[i].StartsWith("-", StringComparison.Ordinal) || disc != null)
                         throw new ArgumentException("Unknown argument " + args[i]);

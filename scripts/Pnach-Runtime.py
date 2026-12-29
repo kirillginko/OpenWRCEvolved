@@ -8,7 +8,10 @@ section is never applied in part.
 """
 
 import argparse
+import hashlib
+import json
 import re
+import runpy
 import sys
 from pathlib import Path
 
@@ -78,20 +81,56 @@ def convert(text, section):
     return entries
 
 
+def runtime_list(source, section):
+    """The --patches list for one section of a patch file, as text."""
+    entries = convert(source.read_text(encoding="utf-8-sig", errors="replace"), section)
+    return "".join(f"{p} {a:08X} {s} {v:08X}\n" if p == 2 else f"{p} {a:08X} {s} {v:X}\n"
+                   for p, a, s, v in entries)
+
+
+def install(source, serial, backend, slot, program, data):
+    """Check a player's NTSC patch file and keep its runtime list under data/cache/ntsc, for Windows.
+
+    Returns the list's path and the key that names it and the NTSC cache. MacRun does the same steps.
+    """
+    if serial != "SCES-53247":
+        raise PnachError("The NTSC patch is for SCES-53247. This disc is a different edition.")
+    # PCSX2 names patch files after the CRC of the executable they were written for.
+    named = re.search(r"_([0-9A-Fa-f]{8})\.pnach$", source.name)
+    if named:
+        crc = runpy.run_path(str(backend / "scripts" / "pnach.py"))["crc"]
+        actual = f"{crc((backend / 'games' / slot / 'disc' / program).read_bytes()):08X}"
+        if named.group(1).upper() != actual:
+            raise PnachError(f"The patch file is for CRC {named.group(1).upper()}, but this disc's program is {actual}.")
+    listed = runtime_list(source, "NTSC").encode("ascii")
+    key = hashlib.sha256(listed).hexdigest()[:16]
+    folder = data / "cache" / "ntsc"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"patches-{key}.txt"
+    target.write_bytes(listed)
+    return target, key
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("pnach", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--section", default="NTSC")
+    parser.add_argument("--install", type=Path, metavar="DATA", help="keep the list under DATA and print its path")
+    for name in ("serial", "backend", "slot", "program"):
+        parser.add_argument("--" + name)
     args = parser.parse_args()
+    if bool(args.output) == bool(args.install):
+        parser.error("Give either an output file or --install.")
     try:
-        text = args.pnach.read_text(encoding="utf-8-sig", errors="replace")
-        entries = convert(text, args.section)
+        if args.install:
+            target, key = install(args.pnach, args.serial, Path(args.backend), args.slot, args.program, args.install)
+            print(json.dumps({"list": str(target), "key": key}))
+        else:
+            args.output.write_text(runtime_list(args.pnach, args.section), encoding="ascii")
     except (OSError, PnachError) as error:
         print(f"Cannot use the patch file: {error}", file=sys.stderr)
         return 2
-    args.output.write_text("".join(f"{p} {a:08X} {s} {v:08X}\n" if p == 2 else f"{p} {a:08X} {s} {v:X}\n"
-                                   for p, a, s, v in entries), encoding="ascii")
     return 0
 
 

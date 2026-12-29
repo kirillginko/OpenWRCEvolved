@@ -125,6 +125,8 @@ WrcRecomp.app/Contents/MacOS/WrcRecomp --prepare --disc '/path/to/WRC Rally Evol
 WrcRecomp.app/Contents/MacOS/WrcRecomp --disc '/path/to/WRC Rally Evolved.iso' --ntsc-pnach '/path/to/SCES-53247_CBBC2E7F.pnach'
 ```
 
+On Windows the same option works with the EXE (not yet tried on a Windows PC): run it once with `--prepare --disc ... --ntsc-pnach ...`, then start with `--disc ... --ntsc-pnach ...`.
+
 The launcher converts the file's `[NTSC]` section with `Pnach-Runtime.py`, including PCSX2's conditional `D` lines, which the runtime now evaluates every frame (`ps2-native-recomp-z-wrc-pnach-guards.patch`). Without those conditions the game writes the change into its code before unpacking it and stalls. The patched functions differ from the PAL ones, so the NTSC mode keeps its own Easy Setup cache and starts from a copy of the PAL memory card (`wrc-sces-53247-ntsc.ps2`). `--prepare` with the file prepares the PAL cache first, then starts the NTSC cache from a copy of it, so only the changed functions are translated again. From an empty cache the run re-translated the whole code window at each stage-load miss and stalled. Run `--prepare` with the same file before playing; without the prepared cache, the first stage load can take several minutes. Some code runs only in NTSC mode (for example 0x0043EB80 in a stage), and the PAL translation does not cover it. Interpreted, it made the stage crawl, so this mode compiles new code while the game waits (`PS2_EE_INTERACTIVE=0`, `PS2_EE_LIVE_REPEATED_INTERPRET=0`). Easy Setup prepares Monte Carlo SS1 in two passes: the second runs with the threading of play, because the code window at the stage start differs with load timing. The window still varies a little between runs, so the first stage start can wait once (30 to 50 seconds in tests); after one play the scripted route compiled nothing in two further runs. A rally it did not prepare pauses on its loading screen the first time, typically 15 to 30 seconds per new piece of code, and is cached afterwards.
 
 The section's height lines change the NTSC frame buffer from 512x420 to 512x512. They land after the game has unpacked its code, when the PAL translation of that function is already running. The runtime therefore re-checks translated code whenever a patch line changes memory, as it does after the game's own `FlushCache` (`ps2-native-recomp-z-wrc-pnach-recheck.patch`). The HUD then sits at the bottom of a 512-line picture, of which an NTSC TV shows 424 lines. In this mode the launcher sets `PS2_FULL_DISPLAY=1` (`ps2-native-recomp-z-wrc-z-full-display.patch`), so the whole rev counter is visible. Set `PS2_FULL_DISPLAY=0` to get the TV crop.
@@ -138,6 +140,29 @@ Measured on Apple Silicon at 1x: from the Monte Carlo SS1 start, the stage clock
 ### 60 fps on a Mac screen
 
 Measured on an M2 Max (3456x2234 display) from a Monte Carlo SS1 snapshot while driving, with the game's NTSC mode: at internal 1x a threaded run needs 8.9 ms per frame, and a fullscreen window run with the wide camera, VSync and the sharp look showed 1797 new pictures in 1800 refreshes with no audio stretching. Higher internal scales are limited by the GPU painter (about 24 ms per frame at 2x and 45 ms at 3x), so for full screen use 1x and let the picture look scale it: `--picture-look sharp_edges` (bicubic with light sharpening and smoothed edges; F2 cycles the looks) and `--vsync on`. `ps2-native-recomp-z-wrc-z-perf-decode-share.patch` replaces a quadratic search in the drawing thread's texture-decode planning (frames identical, about 2.4 ms less per frame on a single thread).
+
+### FSR 1 and MetalFX looks (experimental)
+
+`--picture-look fsr1` (AMD FidelityFX Super Resolution 1; plain wgpu, so meant for every platform, but run on macOS only so far) and `--picture-look metalfx` (Apple's MetalFX spatial scaler, macOS 13 or newer)
+are two more ways to enlarge the picture to the window (`ps2-native-recomp-z-wrc-zz-window-upscalers.patch`). F2 cycles through them too. They are off by
+default: `sharp_edges` stays the default look. Where a scaler cannot run, MetalFX falls back to FSR 1 and both fall back to `sharp_edges` (also when the
+picture is as large as the window, for example at 4x); the log line `[video] upscaler for look` names what runs. The HUD is part of the game's picture and is
+enlarged with it. The WGSL port of FSR 1 carries AMD's MIT license in `upscale.wgsl`.
+
+Measured on an M2 Max at 1x (512 lines), GPU time per picture:
+
+| Picture in the window | sharp_edges | FSR 1 | MetalFX |
+|---|---|---|---|
+| 1728x991 (Monte Carlo SS1) | 0.78 ms | 0.31 ms | 0.22 ms |
+| 1321x991 (Sweden SS1) | 0.55 ms | 0.25 ms | 0.18 ms |
+| 2642x1982, Retina (Sweden SS1) | 1.96 ms | 0.87 ms | 0.60 ms |
+
+All three kept full speed over 480 refreshes of a heavy Sweden stretch. Against the same frames drawn at 4x, neither scaler was clearly closer than
+`sharp_edges` (Sweden: PSNR 32.6 / 32.2 / 32.2 dB, SSIM 0.912 / 0.918 / 0.918; Mexico: 31.7 / 31.0 / 31.0 dB, 0.931 / 0.928 / 0.929). Both look crisper: thin lines
+such as the roof antenna hold together better, and gravel shows more grain. `PS2_LOOK_BENCH=<folder>` with `PS2_GPU_PROFILE` repeats the timing and writes the pictures.
+
+The bundled wgpu-native declares a function for its Metal queue but returns null, so the runner notes the queue while wgpu creates it (`metalfx.mm`).
+Recheck this when updating wgpu-native.
 
 ### Heavy stages (Sweden)
 

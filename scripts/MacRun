@@ -28,7 +28,7 @@ WrcRecomp --disc PATH [--data-dir PATH] [--setup-dir PATH]
           [--window-size WIDTHxHEIGHT] [--render-scale 1..4|auto]
           [--refresh-rate disc|60] [--ntsc-pnach FILE]
           [--texture-filter console|aniso2|aniso4|aniso8|aniso16]
-          [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft]
+          [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1|metalfx]
           [--mipmaps off|on|trilinear]
           [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]
 
@@ -85,8 +85,8 @@ done
 [[ -z "$scale" || "$scale" == auto || "$scale" =~ ^[1-4]$ ]] || fail 2 'Choose auto or a render scale from 1 to 4.'
 [[ "$texture_filter" =~ ^(console|aniso(2|4|8|16))$ ]] || fail 2 'Choose console, aniso2, aniso4, aniso8 or aniso16 for texture filtering.'
 [[ "$mipmaps" =~ ^(off|on|trilinear)$ ]] || fail 2 'Choose off, on or trilinear for mipmaps.'
-[[ -z "$look" || "$look" =~ ^(sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft)$ ]] ||
-    fail 2 'Choose sharp_edges, sharp, crisp_edges, crisp, soft_edges or soft for the picture look.'
+[[ -z "$look" || "$look" =~ ^(sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1|metalfx)$ ]] ||
+    fail 2 'Choose sharp_edges, sharp, crisp_edges, crisp, soft_edges, soft, fsr1 or metalfx for the picture look.'
 case "$controller" in
     wheel-trace) controller=wheel; export PS2_WHEEL_FFB=trace ;;
     wheel-ffb) controller=wheel; export PS2_WHEEL_FFB=1 ;;
@@ -312,7 +312,8 @@ if [[ -n "$controller" ]]; then export PS2_PAD_PROFILE="$controller"; fi
 # the extra reads along slanted surfaces (roads) are what sharpen the picture.
 case "$texture_filter" in aniso*) export PS2_ANISO="${texture_filter#aniso}" ;; esac
 # How the picture is enlarged to the window (blit.wgsl; F2 cycles it and keys.ini keeps it). Given here it applies to
-# this run only. sharp_edges: bicubic with light sharpening and smoothed edges.
+# this run only. sharp_edges: bicubic with light sharpening and smoothed edges. fsr1 and metalfx (patch
+# z-wrc-zz-window-upscalers) are experimental.
 if [[ -n "$look" ]]; then export PS2_LOOK="$look"; fi
 # Generated mipmaps (patch z-wrc-zz-mipmaps): WRC has none, so distant gravel and snow, one texel out of many per pixel, crawled like a dither
 # pattern. "on" reads the nearest level (full speed in a heavy Sweden stretch at 1x); "trilinear" blends two levels (about 3 ms more a frame there).

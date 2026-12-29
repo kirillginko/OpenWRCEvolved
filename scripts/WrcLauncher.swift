@@ -35,7 +35,8 @@ enum Options {
                           Choice(value: "Off (original)", label: "Off (original)")]
     static let look = [Choice(value: "Sharp + smooth edges", label: "Sharp + smooth edges"), Choice(value: "Sharp", label: "Sharp"),
                        Choice(value: "Crisp + smooth edges", label: "Crisp + smooth edges"), Choice(value: "Crisp", label: "Crisp"),
-                       Choice(value: "Soft + smooth edges", label: "Soft + smooth edges"), Choice(value: "Soft", label: "Soft")]
+                       Choice(value: "Soft + smooth edges", label: "Soft + smooth edges"), Choice(value: "Soft", label: "Soft"),
+                       Choice(value: "MetalFX", label: "MetalFX (experimental)"), Choice(value: "FSR 1", label: "FSR 1 (experimental)")]
     static let display = [Choice(value: "Window 4:3 (1280x960)", label: "Window 4:3 (1280 x 960)"),
                           Choice(value: "Window 16:9 (1600x900)", label: "Window 16:9 (1600 x 900)"),
                           Choice(value: "Fullscreen", label: "Fullscreen")]
@@ -85,6 +86,7 @@ final class Settings: ObservableObject {
         a += ["--mipmaps", mipmaps.hasPrefix("Mipmaps, trilinear") ? "trilinear" : mipmaps.hasPrefix("Mipmaps") ? "on" : "off"]
         var word = look.hasPrefix("Crisp") ? "crisp" : look.hasPrefix("Soft") ? "soft" : "sharp"
         if look.hasSuffix("smooth edges") { word += "_edges" }
+        if look == "MetalFX" { word = "metalfx" } else if look == "FSR 1" { word = "fsr1" }
         a += ["--picture-look", word, "--vsync", "on"]
         if display == "Fullscreen" { a.append("--fullscreen") }
         else { a += ["--window-size", display.hasPrefix("Window 16:9") ? "1600x900" : "1280x960"] }

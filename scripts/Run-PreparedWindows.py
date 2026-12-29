@@ -4,6 +4,7 @@ import argparse
 import os
 import re
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ BACKEND_REVISION = "157e1781de61c1b338986a8f6350024838c048f1"
 RUNNER_REVISION = "gs-native32-20"
 PREPARE_FIRST = "Run --prepare with this disc before using --direct."
 INSPECTOR = Path(__file__).with_name("Inspect-Disc.py")
+CONVERTER = Path(__file__).with_name("Pnach-Runtime.py")
 
 
 def identify(backend, disc):
@@ -90,6 +92,11 @@ def launch(args, disc, backend, identity, slot):
     temp = args.SetupDirectory / "temp"
     temp.mkdir(parents=True, exist_ok=True)
     cache = player / "cache" / BACKEND_REVISION / slot
+    patches = None
+    if getattr(args, "NtscPnach", None):
+        install = runpy.run_path(str(CONVERTER))["install"]
+        patches, key = install(args.NtscPnach, identity["serial"], backend, slot, identity["program"], player)
+        cache = cache.with_name(f"{slot}-ntsc-{key}")
     env = os.environ.copy()
     if not env.get("PS2_GPU_BACKEND") and (cache / ".prefer-vulkan").is_file():
         env["PS2_GPU_BACKEND"] = "vulkan"
@@ -125,9 +132,19 @@ def launch(args, disc, backend, identity, slot):
         env.setdefault("PS2_GPU_SUBMIT_THREAD", "1")
     if args.WindowSize:
         env["PS2_WINDOW_SIZE"] = args.WindowSize
+    if patches:
+        # The game's own NTSC mode, set up as MacRun does: show the whole 512 line picture, and compile
+        # the code only this mode reaches while the game waits.
+        env.setdefault("PS2_FULL_DISPLAY", "1")
+        env.update(PS2_EE_CXX=str(compiler), PS2_EE_INTERACTIVE="0", PS2_EE_LIVE_REPEATED_INTERPRET="0")
+        if args.RenderScale in (None, "1"):
+            env.setdefault("PS2_TILE_THREAD", "1")
+            env.setdefault("PS2_GPU_SUBMIT_THREAD", "1")
 
     command = [str(runner), "--disc", disc.as_posix(), "--game-dir", str(player), "--no-record",
-               "--pal" if identity["video"] == "PAL" else "--ntsc"]
+               "--pal" if identity["video"] == "PAL" and not patches else "--ntsc"]
+    if patches:
+        command.extend(("--patches", str(patches)))
     if not args.Headless:
         command.append("--window")
     if args.Fullscreen:
@@ -137,7 +154,14 @@ def launch(args, disc, backend, identity, slot):
     if args.Widescreen or getattr(args, "WideCamera", False):
         command.append("--widescreen")
     if not args.NoSave:
-        command.extend(("--memcard", str(player / f"wrc-{identity['serial'].lower()}.ps2")))
+        card = player / f"wrc-{identity['serial'].lower()}.ps2"
+        if patches:
+            # NTSC mode starts from a copy of the PAL card and never writes the PAL card itself.
+            ntsc_card = card.with_name(f"{card.stem}-ntsc.ps2")
+            if not ntsc_card.is_file() and card.is_file():
+                shutil.copyfile(card, ntsc_card)
+            card = ntsc_card
+        command.extend(("--memcard", str(card)))
     if args.FrameLimit:
         command.extend(("--frames", str(args.FrameLimit)))
 
@@ -163,6 +187,7 @@ def main():
     for flag in ("Fullscreen", "Widescreen", "WideCamera", "Headless", "NoSave"):
         parser.add_argument(f"-{flag}", action="store_true")
     parser.add_argument("-WindowSize")
+    parser.add_argument("-NtscPnach", type=Path)
     parser.add_argument("-Presentation", type=str.lower, choices=("standard", "sdl"))
     parser.add_argument("-VSync", type=str.lower, choices=("auto", "on", "off"), default="auto")
     parser.add_argument("-RenderScale", choices=("1", "2", "3", "4", "auto"))
@@ -186,6 +211,8 @@ def main():
         return launch(args, disc, backend, identity, slot)
     except OSError as error:
         parser.exit(3, f"Windows direct launch failed. {error}\n")
+    except ValueError as error:
+        parser.exit(2, f"Cannot use the patch file. {error}\n")
 
 
 if __name__ == "__main__":
