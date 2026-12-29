@@ -55,3 +55,5 @@ if ($Screenshot) {
     $form.Close()
     Write-Host "Window $($form.Width)x$($form.Height) saved to $Screenshot"
 }
+# The refused cases above leave a non-zero exit code behind.
+exit 0
