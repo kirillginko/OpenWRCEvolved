@@ -25,6 +25,7 @@ Expect 'defaults match the Mac launcher' (Arguments @{}) `
 Expect 'every choice reaches the command line' (Arguments @{ mode = 'ntsc'; pnach = 'C:\p.pnach'; picture = 'wide'; scale = 'auto'
         filter = 'aniso8'; mipmaps = 'trilinear'; look = 'fsr1'; display = 'fullscreen' }) `
     '--ntsc-pnach C:\p.pnach --wide-camera --render-scale auto --texture-filter aniso8 --mipmaps trilinear --picture-look fsr1 --vsync on --fullscreen'
+Expect 'NTSC needs no patch file of your own' (Arguments @{ mode = 'ntsc'; pnach = '' }) "--ntsc $(Arguments @{})"
 Expect 'PAL ignores a remembered patch file' (Arguments @{ mode = 'pal'; pnach = 'C:\p.pnach' }) (Arguments @{})
 
 $picture = Method 'SetPicture'

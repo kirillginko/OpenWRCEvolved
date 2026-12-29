@@ -116,10 +116,26 @@ class DirectLaunchTests(unittest.TestCase):
         self.assertNotIn("PS2_FULL_DISPLAY", self.env)
 
 
+BUNDLED = SCRIPTS.parent / "ntsc" / "SCES-53247_CBBC2E7F.pnach"
+
+
+class BundledPatchTests(unittest.TestCase):
+    def test_holds_only_the_ntsc_section_and_names_its_author(self):
+        text = BUNDLED.read_text(encoding="utf-8")
+        self.assertEqual([line for line in text.splitlines() if line.startswith("[")], ["[NTSC]"])
+        self.assertIn("author=github.com/igorciz777", text)
+
+    def test_converts_to_the_list_the_full_patch_file_gives(self):
+        self.assertEqual(pnach["runtime_list"](BUNDLED, "NTSC"),
+                         "2 00100240 0 01110000\n1 0010030C 4 A0402D\n2 004D9DC4 0 02010063\n"
+                         "1 003064B0 4 24050200\n1 003064B8 4 24060200\n")
+
+
 class PackagingTests(unittest.TestCase):
     def test_the_exe_carries_the_converter(self):
         build = (SCRIPTS / "New-WindowsPreview.ps1").read_text(encoding="utf-8")
         self.assertIn("support/scripts/Pnach-Runtime.py", build)
+        self.assertIn("support/ntsc/SCES-53247_CBBC2E7F.pnach", build)
 
 
 if __name__ == "__main__":

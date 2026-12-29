@@ -1,0 +1,18 @@
+// 60 Hz NTSC mode for WRC: Rally Evolved (SCES-53247, program CRC CBBC2E7F).
+// By igorciz777 (https://github.com/igorciz777). Their work, not covered by this repository's MIT license.
+
+gametitle=WRC Rally Evolved [SCES 53247] (PAL)
+
+[NTSC]
+author=github.com/igorciz777
+description=Enables leftover NTSC code (60fps patch), slightly crops the bottom of the screen
+
+// check if encrypted (earlier than normal check)
+patch=1,EE,D0100240,extended,01110000
+// switch appcore_c PAL/NTSC parameter from 0(PAL) to 1(NTSC)
+patch=1,EE,2010030c,extended,00a0402d
+// check if encrypted
+patch=1,EE,D04D9DC4,extended,02010063
+// change 512x420 to 512x480
+patch=1,EE,203064b0,extended,24050200
+patch=1,EE,203064b8,extended,24060200

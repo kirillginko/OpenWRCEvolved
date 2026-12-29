@@ -29,7 +29,8 @@ internal static class WrcRecomp
         "              [--window-size WIDTHxHEIGHT] [--render-scale 1..4|auto]\n" +
         "              [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]\n" +
         "              [--frame-limit N] [--headless] [--no-save]\n" +
-        "              [--ntsc-pnach PATH]  60 Hz, from your PCSX2 patch file (experimental)\n" +
+        "              [--ntsc]             60 Hz NTSC mode, patch by igorciz777 (experimental)\n" +
+        "              [--ntsc-pnach PATH]  60 Hz from your own PCSX2 patch file instead\n" +
         "              [--texture-filter console|aniso2|aniso4|aniso8|aniso16]\n" +
         "              [--mipmaps off|on|trilinear]\n" +
         "              [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1]\n\n" +
@@ -98,7 +99,11 @@ internal static class WrcRecomp
     {
         var args = new List<string>();
         string pnach;
-        if (Choice(choices, "mode") == "ntsc" && choices.TryGetValue("pnach", out pnach)) AddOption(args, "--ntsc-pnach", pnach);
+        if (Choice(choices, "mode") == "ntsc")
+        {
+            if (choices.TryGetValue("pnach", out pnach) && pnach.Length > 0) AddOption(args, "--ntsc-pnach", pnach);
+            else args.Add("--ntsc");
+        }
         if (Choice(choices, "picture") == "wide") args.Add("--wide-camera");
         AddOption(args, "--render-scale", Choice(choices, "scale"));
         AddOption(args, "--texture-filter", Choice(choices, "filter"));
@@ -179,7 +184,7 @@ internal static class WrcRecomp
             table.SetColumnSpan(list, 2);
             if (row[0] != "mode") continue;
             mode = list;
-            var pnach = file("pnach", "NTSC patch file (.pnach)", () => new OpenFileDialog {
+            var pnach = file("pnach", "Own patch file (optional)", () => new OpenFileDialog {
                 Title = "Your PCSX2 patch file (SCES-53247_CBBC2E7F.pnach)",
                 Filter = "PCSX2 patch files (*.pnach)|*.pnach|All files (*.*)|*.*", RestoreDirectory = true });
             var browsePnach = table.Controls["pnach-browse"];
@@ -193,8 +198,8 @@ internal static class WrcRecomp
             var chosen = PickerChoices(form);
             if (!File.Exists(chosen["disc"]) || !chosen["disc"].EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
                 problem = "Select a readable PS2 ISO or paste its full path.";
-            else if (chosen["mode"] == "ntsc" && !File.Exists(chosen["pnach"]))
-                problem = "Choose your PCSX2 patch file for NTSC mode, or pick PAL 50 Hz.";
+            else if (chosen["mode"] == "ntsc" && chosen["pnach"].Length > 0 && !File.Exists(chosen["pnach"]))
+                problem = "That patch file cannot be found. Clear the box to use the built-in one.";
             if (problem != null) MessageBox.Show(form, problem, form.Text);
             else form.DialogResult = DialogResult.OK;
         };
@@ -300,6 +305,8 @@ internal static class WrcRecomp
         string setup = null;
         string mode = "Play";
         bool direct = false;
+        bool ntsc = false;
+        bool ownPatch = false;
         bool fullscreen = false;
         var options = new List<string>();
         bool picked = args.Length == 0;
@@ -354,11 +361,13 @@ internal static class WrcRecomp
                     SetPicture(args[i], Value(args, ref i));
                     break;
                 case "--window-size": AddOption(options, "-WindowSize", Value(args, ref i)); break;
+                case "--ntsc": ntsc = true; break;
                 case "--ntsc-pnach":
                     string pnach = Path.GetFullPath(Value(args, ref i));
                     if (!File.Exists(pnach))
                         throw new ArgumentException("Choose a readable PCSX2 patch file (.pnach) for --ntsc-pnach.");
                     AddOption(options, "-NtscPnach", pnach);
+                    ownPatch = true;
                     break;
                 default:
                     if (args[i].StartsWith("-", StringComparison.Ordinal) || disc != null)
@@ -382,6 +391,8 @@ internal static class WrcRecomp
         if (direct && mode != "Play") throw new ArgumentException("--direct is a play option.");
 
         string support = InstallSupport(data);
+        // The built-in patch, by igorciz777 (ntsc/ in the source). A file of your own takes its place.
+        if (ntsc && !ownPatch) AddOption(options, "-NtscPnach", Path.Combine(support, "ntsc", "SCES-53247_CBBC2E7F.pnach"));
         if (direct)
         {
             string python = Path.Combine(setup, "portable", "python", "python.exe");

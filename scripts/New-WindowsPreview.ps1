@@ -26,6 +26,7 @@ $resources = [ordered]@{
     'support/scripts/Run-PreparedWindows.py' = (Join-Path $PSScriptRoot 'Run-PreparedWindows.py')
     'support/scripts/Warm-Stage.py' = (Join-Path $PSScriptRoot 'Warm-Stage.py')
     'support/scripts/Pnach-Runtime.py' = (Join-Path $PSScriptRoot 'Pnach-Runtime.py')
+    'support/ntsc/SCES-53247_CBBC2E7F.pnach' = (Join-Path $root 'ntsc/SCES-53247_CBBC2E7F.pnach')
     'support/recomplauncher.json' = (Join-Path $root 'recomplauncher.json')
     'support/LICENSE' = (Join-Path $root 'LICENSE')
     "support/sources/$backend" = $archive
