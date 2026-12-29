@@ -46,7 +46,7 @@ Both tested European revisions finished Monte Carlo SS1 on Windows 11. After a f
 
 Choose **Wheel and pedals** under Controller layout or launch with
 `--controller-layout wheel`. Press **F6** in windowed mode and follow the title bar.
-On Windows, double-click the EXE to pick a layout without typing commands.
+On Windows, double-click the EXE to choose the game mode, picture, resolution, texture filtering, distant textures, screen scaling, display and controls without typing commands. The choices are remembered in `WrcRecompData/launcher.ini`. MetalFX is macOS only.
 For optional force feedback, first test **USB trace** with the motor off.
 The 1% setting requires a separate F7 press. Hardware feedback is still
 awaiting physical verification. See the [calibration guide](docs/wheel.md) for separate USB pedals, shared axes and testing.

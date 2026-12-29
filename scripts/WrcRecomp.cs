@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -28,7 +29,10 @@ internal static class WrcRecomp
         "              [--window-size WIDTHxHEIGHT] [--render-scale 1..4|auto]\n" +
         "              [--controller-layout classic|racing-triggers|wheel|wheel-trace|wheel-ffb]\n" +
         "              [--frame-limit N] [--headless] [--no-save]\n" +
-        "              [--ntsc-pnach PATH]  60 Hz, from your PCSX2 patch file (experimental)\n\n" +
+        "              [--ntsc-pnach PATH]  60 Hz, from your PCSX2 patch file (experimental)\n" +
+        "              [--texture-filter console|aniso2|aniso4|aniso8|aniso16]\n" +
+        "              [--mipmaps off|on|trilinear]\n" +
+        "              [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1]\n\n" +
         "Choose a retail PlayStation 2 ISO. The launcher builds the runner locally.\n" +
         "Use --version to print the launcher version.";
 
@@ -61,67 +65,200 @@ internal static class WrcRecomp
         return code;
     }
 
-    // Only the interactive portable launcher asks. Automation and Easy Setup
-    // keep their explicit layout and never open a controls dialog.
-    private static string PickDisc(string previous, bool chooseLayout, out string selectedLayout)
+    // The settings window's choices, as on the Mac launcher (WrcLauncher.swift). Each row is
+    // key, label, then value and text pairs; the first pair is the default.
+    private static readonly string[][] Rows = {
+        new[] { "mode", "Game mode", "pal", "PAL 50 Hz (original)", "ntsc", "NTSC 60 Hz (the game's own mode, experimental)" },
+        new[] { "picture", "Picture", "4:3", "4:3", "wide", "Wide race camera (16:9)" },
+        new[] { "scale", "Internal resolution", "1", "1x native", "2", "2x", "3", "3x", "4", "4x", "auto", "Auto (2x, drops to 1x when slow)" },
+        new[] { "filter", "Texture filtering", "console", "Console (as the game asks)", "aniso2", "Anisotropic 2x",
+                "aniso4", "Anisotropic 4x", "aniso8", "Anisotropic 8x", "aniso16", "Anisotropic 16x" },
+        new[] { "mipmaps", "Distant textures", "on", "Mipmaps (smooth, no shimmer)", "trilinear", "Mipmaps, trilinear (smoothest, slower)",
+                "off", "Off (original)" },
+        new[] { "look", "Scaling to the screen", "sharp_edges", "Sharp + smooth edges", "sharp", "Sharp", "crisp_edges", "Crisp + smooth edges",
+                "crisp", "Crisp", "soft_edges", "Soft + smooth edges", "soft", "Soft", "fsr1", "FSR 1 (experimental)" },
+        new[] { "display", "Display", "1280x960", "Window 4:3 (1280 x 960)", "1600x900", "Window 16:9 (1600 x 900)", "fullscreen", "Fullscreen" },
+        new[] { "controls", "Controls", "classic", "Classic controller / keyboard", "racing-triggers", "Racing triggers",
+                "wheel", "Wheel and pedals (input only)", "wheel-trace", "Wheel and pedals + USB trace (no force)",
+                "wheel-ffb", "Wheel + force feedback (1%, F7 to arm)" }
+    };
+
+    private static string Choice(IDictionary<string, string> choices, string key)
     {
-        selectedLayout = null;
-        Application.EnableVisualStyles();
-        using (var form = new Form())
+        string[] row = Array.Find(Rows, candidate => candidate[0] == key);
+        string value;
+        if (choices.TryGetValue(key, out value))
+            for (int i = 2; i < row.Length; i += 2)
+                if (row[i] == value) return value;
+        return row[2];
+    }
+
+    // The command line the window's choices stand for. Controls are added by the caller.
+    internal static List<string> PickerArguments(IDictionary<string, string> choices)
+    {
+        var args = new List<string>();
+        string pnach;
+        if (Choice(choices, "mode") == "ntsc" && choices.TryGetValue("pnach", out pnach)) AddOption(args, "--ntsc-pnach", pnach);
+        if (Choice(choices, "picture") == "wide") args.Add("--wide-camera");
+        AddOption(args, "--render-scale", Choice(choices, "scale"));
+        AddOption(args, "--texture-filter", Choice(choices, "filter"));
+        AddOption(args, "--mipmaps", Choice(choices, "mipmaps"));
+        AddOption(args, "--picture-look", Choice(choices, "look"));
+        AddOption(args, "--vsync", "on");
+        string display = Choice(choices, "display");
+        if (display == "fullscreen") args.Add("--fullscreen");
+        else AddOption(args, "--window-size", display);
+        return args;
+    }
+
+    // The runner reads these three from the environment, which the setup script and Python pass on.
+    private static void SetPicture(string option, string value)
+    {
+        string name, setting;
+        if (option == "--texture-filter")
         {
-            form.Text = "WRC: Rally Evolved";
-            form.FormBorderStyle = FormBorderStyle.FixedDialog;
-            form.StartPosition = FormStartPosition.CenterScreen;
-            form.AutoScaleMode = AutoScaleMode.Font;
-            form.MaximizeBox = form.MinimizeBox = false;
-            form.AutoSize = true;
-            form.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            var panel = new FlowLayoutPanel {
-                FlowDirection = FlowDirection.TopDown, WrapContents = false,
-                Padding = new Padding(16), AutoSize = true, Dock = DockStyle.Fill
-            };
-            form.Controls.Add(panel);
-            panel.Controls.Add(new Label { Text = "PS2 disc image (.iso)", AutoSize = true });
-            var path = new TextBox { Width = 340, Text = previous };
-            panel.Controls.Add(path);
-            var browse = new Button { Text = "Browse...", Width = 100, Height = 30 };
+            if (Array.IndexOf(new[] { "console", "aniso2", "aniso4", "aniso8", "aniso16" }, value) < 0)
+                throw new ArgumentException("Choose console, aniso2, aniso4, aniso8 or aniso16 for texture filtering.");
+            name = "PS2_ANISO";
+            setting = value == "console" ? null : value.Substring("aniso".Length);
+        }
+        else if (option == "--mipmaps")
+        {
+            if (value != "off" && value != "on" && value != "trilinear")
+                throw new ArgumentException("Choose off, on or trilinear for mipmaps.");
+            name = "PS2_GENMIP";
+            setting = value == "on" ? "1" : value == "trilinear" ? "2" : null;
+        }
+        else
+        {
+            if (Array.IndexOf(new[] { "sharp_edges", "sharp", "crisp_edges", "crisp", "soft_edges", "soft", "fsr1" }, value) < 0)
+                throw new ArgumentException("Choose sharp_edges, sharp, crisp_edges, crisp, soft_edges, soft or fsr1 for the picture look.");
+            name = "PS2_LOOK";
+            setting = value;
+        }
+        Environment.SetEnvironmentVariable(name, setting);
+    }
+
+    private static Form BuildPicker(IDictionary<string, string> saved, bool chooseControls)
+    {
+        var form = new Form {
+            Text = "WRC: Rally Evolved", FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false,
+            StartPosition = FormStartPosition.CenterScreen, AutoScaleMode = AutoScaleMode.Font,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
+        };
+        var table = new TableLayoutPanel { ColumnCount = 3, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(16) };
+        form.Controls.Add(table);
+        Func<string, string> remembered = key => { string value; return saved.TryGetValue(key, out value) ? value : ""; };
+        Action<string> label = text => table.Controls.Add(new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left });
+        Func<string, string, Func<OpenFileDialog>, TextBox> file = (key, text, dialog) => {
+            label(text);
+            var box = new TextBox { Name = key, Width = 320, Text = remembered(key), Anchor = AnchorStyles.Left };
+            table.Controls.Add(box);
+            var browse = new Button { Name = key + "-browse", Text = "Browse...", Width = 90, Height = 28 };
             browse.Click += delegate {
-                using (var picker = DiscDialog(path.Text))
+                using (var picker = dialog())
                 {
-                    if (picker.ShowDialog(form) == DialogResult.OK) path.Text = picker.FileName;
+                    if (picker.ShowDialog(form) == DialogResult.OK) box.Text = picker.FileName;
                 }
             };
-            panel.Controls.Add(browse);
-            panel.Controls.Add(new Label { Text = chooseLayout
-                ? "Paste a path or browse, then choose controls to play."
-                : "Paste a path or browse, then press Play.", AutoSize = true });
-            string[] labels = { "Classic controller / keyboard", "Racing triggers",
-                                "Wheel and pedals (input only)", "Wheel and pedals + USB trace (no force)",
-                                "Wheel + force feedback (1%, F7 to arm)" };
-            if (!chooseLayout) labels = new[] { "Play" };
-            for (int i = 0; i < labels.Length; ++i)
-            {
-                var choice = new Button { Text = labels[i], Width = 340, Height = 36,
-                                          DialogResult = DialogResult.OK, Tag = i };
-                choice.Click += delegate(object sender, EventArgs e) {
-                    string value = path.Text.Trim().Trim('"');
-                    if (!File.Exists(value) || !value.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
-                    {
-                        form.DialogResult = DialogResult.None;
-                        MessageBox.Show(form, "Select a readable PS2 ISO or paste its full path.", form.Text);
-                        path.Focus();
-                        return;
-                    }
-                    form.Tag = ((Button)sender).Tag;
-                };
-                panel.Controls.Add(choice);
-                if (i == 0) form.AcceptButton = choice;
-            }
-            panel.Controls.Add(new Label { Text = "F6 calibrates. For force, choose the F7 option and arm in a stage.", AutoSize = true });
-            if (form.ShowDialog() != DialogResult.OK || form.Tag == null) return null;
-            if (chooseLayout) selectedLayout = InteractiveLayout((int)form.Tag);
-            return path.Text.Trim().Trim('"');
+            table.Controls.Add(browse);
+            return box;
+        };
+        var disc = file("disc", "PS2 disc image (.iso)", () => DiscDialog(""));
+        ComboBox mode = null;
+        foreach (string[] row in Rows)
+        {
+            if (row[0] == "controls" && !chooseControls) continue;
+            label(row[1]);
+            var list = new ComboBox { Name = row[0], Width = 320, DropDownStyle = ComboBoxStyle.DropDownList };
+            for (int i = 3; i < row.Length; i += 2) list.Items.Add(row[i]);
+            string value = Choice(saved, row[0]);
+            for (int i = 2; i < row.Length; i += 2)
+                if (row[i] == value) list.SelectedIndex = (i - 2) / 2;
+            table.Controls.Add(list);
+            table.SetColumnSpan(list, 2);
+            if (row[0] != "mode") continue;
+            mode = list;
+            var pnach = file("pnach", "NTSC patch file (.pnach)", () => new OpenFileDialog {
+                Title = "Your PCSX2 patch file (SCES-53247_CBBC2E7F.pnach)",
+                Filter = "PCSX2 patch files (*.pnach)|*.pnach|All files (*.*)|*.*", RestoreDirectory = true });
+            var browsePnach = table.Controls["pnach-browse"];
+            Action follow = () => pnach.Enabled = browsePnach.Enabled = mode.SelectedIndex == 1;
+            mode.SelectedIndexChanged += delegate { follow(); };
+            follow();
         }
+        var play = new Button { Text = "Play", Width = 320, Height = 36 };
+        play.Click += delegate {
+            string problem = null;
+            var chosen = PickerChoices(form);
+            if (!File.Exists(chosen["disc"]) || !chosen["disc"].EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+                problem = "Select a readable PS2 ISO or paste its full path.";
+            else if (chosen["mode"] == "ntsc" && !File.Exists(chosen["pnach"]))
+                problem = "Choose your PCSX2 patch file for NTSC mode, or pick PAL 50 Hz.";
+            if (problem != null) MessageBox.Show(form, problem, form.Text);
+            else form.DialogResult = DialogResult.OK;
+        };
+        table.Controls.Add(new Label { AutoSize = true });
+        table.Controls.Add(play);
+        table.SetColumnSpan(play, 2);
+        form.AcceptButton = play;
+        return form;
+    }
+
+    private static Dictionary<string, string> PickerChoices(Form form)
+    {
+        var chosen = new Dictionary<string, string>();
+        foreach (Control control in form.Controls[0].Controls)
+        {
+            var list = control as ComboBox;
+            if (list != null)
+                chosen[list.Name] = Array.Find(Rows, row => row[0] == list.Name)[2 + 2 * list.SelectedIndex];
+            else if (control is TextBox)
+                chosen[control.Name] = control.Text.Trim().Trim('"');
+        }
+        return chosen;
+    }
+
+    // A double-click shows the settings window and returns its command line, or null when closed.
+    private static string[] PickSettings(string data)
+    {
+        string settings = Path.Combine(data, "launcher.ini");
+        string lastDisc = Path.Combine(data, "disc.txt");
+        var saved = new Dictionary<string, string>();
+        if (File.Exists(settings))
+            foreach (string line in File.ReadAllLines(settings, Encoding.UTF8))
+            {
+                int split = line.IndexOf('=');
+                if (split > 0) saved[line.Substring(0, split)] = line.Substring(split + 1);
+            }
+        if (File.Exists(lastDisc)) saved["disc"] = File.ReadAllText(lastDisc).Trim();
+        bool chooseControls = String.IsNullOrEmpty(Environment.GetEnvironmentVariable("PS2_PAD_PROFILE"));
+        Application.EnableVisualStyles();
+        using (var form = BuildPicker(saved, chooseControls))
+        {
+            if (form.ShowDialog() != DialogResult.OK) return null;
+            foreach (var choice in PickerChoices(form)) saved[choice.Key] = choice.Value;
+        }
+        Directory.CreateDirectory(data);
+        var lines = new List<string>();
+        foreach (var choice in saved) lines.Add(choice.Key + "=" + choice.Value);
+        File.WriteAllLines(settings, lines.ToArray(), Encoding.UTF8);
+        var args = PickerArguments(saved);
+        if (chooseControls)
+        {
+            // Never inherit a previous motor setting when starting from the window.
+            Environment.SetEnvironmentVariable("PS2_WHEEL_FFB", null);
+            AddOption(args, "--controller-layout", Choice(saved, "controls"));
+        }
+        AddOption(args, "--disc", saved["disc"]);
+        return args.ToArray();
+    }
+
+    // Asks only for a disc, for a command line that names other options but no disc.
+    private static string PickDisc(string previous)
+    {
+        using (var picker = DiscDialog(previous))
+            return picker.ShowDialog() == DialogResult.OK ? picker.FileName : null;
     }
 
     private static OpenFileDialog DiscDialog(string previous)
@@ -150,6 +287,12 @@ internal static class WrcRecomp
         }
     }
 
+    private static string DataFolder(string requested)
+    {
+        return Path.GetFullPath(String.IsNullOrEmpty(requested)
+            ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WrcRecompData") : requested);
+    }
+
     private static int Run(string[] args)
     {
         string disc = null;
@@ -159,6 +302,12 @@ internal static class WrcRecomp
         bool direct = false;
         bool fullscreen = false;
         var options = new List<string>();
+        bool picked = args.Length == 0;
+        if (picked)
+        {
+            args = PickSettings(DataFolder(data));
+            if (args == null) return 0;
+        }
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -199,6 +348,11 @@ internal static class WrcRecomp
                         throw new ArgumentException("Unknown controller layout. Run --help for the available options.");
                     AddOption(options, "-ControllerLayout", layout);
                     break;
+                case "--texture-filter":
+                case "--mipmaps":
+                case "--picture-look":
+                    SetPicture(args[i], Value(args, ref i));
+                    break;
                 case "--window-size": AddOption(options, "-WindowSize", Value(args, ref i)); break;
                 case "--ntsc-pnach":
                     string pnach = Path.GetFullPath(Value(args, ref i));
@@ -214,19 +368,14 @@ internal static class WrcRecomp
             }
         }
 
-        data = Path.GetFullPath(String.IsNullOrEmpty(data)
-            ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WrcRecompData") : data);
+        data = DataFolder(data);
         setup = Path.GetFullPath(String.IsNullOrEmpty(setup) ? Path.Combine(data, "cache", "setup") : setup);
         string lastDisc = Path.Combine(data, "disc.txt");
-        bool interactive = disc == null && !direct && mode == "Play";
-        if (interactive)
+        bool interactive = picked || (disc == null && !direct && mode == "Play");
+        if (disc == null && interactive)
         {
-            string previous = File.Exists(lastDisc) ? File.ReadAllText(lastDisc).Trim() : "";
-            bool chooseLayout = args.Length == 0 && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("PS2_PAD_PROFILE"));
-            string selected;
-            disc = PickDisc(previous, chooseLayout, out selected);
+            disc = PickDisc(File.Exists(lastDisc) ? File.ReadAllText(lastDisc).Trim() : "");
             if (disc == null) return 0;
-            if (selected != null) AddOption(options, "-ControllerLayout", selected);
         }
         if (disc == null || !File.Exists(disc) || !String.Equals(Path.GetExtension(disc), ".iso", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Choose a readable retail PS2 DVD ISO.");
