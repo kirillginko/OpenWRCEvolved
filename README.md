@@ -28,6 +28,8 @@ If loud sounds crackle, try **F1 → Mix headroom**. Start with 3 dB and raise i
 
 The audio player can slow down sooner when a frame blocks sound production. It shortens the search for matching audio samples when the buffer is nearly empty and reduces the extra latency after a stall. This helps with brief interruptions. A long graphics or disk stall can still cause silence.
 
+Setup drives SS1 of Monte Carlo, Sweden, Mexico and New Zealand unseen, with a blank temporary memory card, so that most racing code is compiled before you play (10 to 30 minutes, once).
+
 Automatic Easy Setup on Windows can prepare the Monte Carlo code caches without drawing the hidden run. It still runs the stage, checks the generated libraries and waits for a successful exit before publishing them. An explicit graphics API or a previous Vulkan recovery keeps the rendered setup path. The change only applies to the private setup run. Normal races still render every requested frame.
 
 ## Changes in v0.2.8

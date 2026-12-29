@@ -29,7 +29,7 @@ Expect 'NTSC needs no patch file of your own' (Arguments @{ mode = 'ntsc'; pnach
 Expect 'patch options reach the command line' (Arguments @{ blur = 'off'; distance = 'on'; crowd = 'on'; ffb = 'on'; debug = 'on' }) `
     "--mods motion-blur,draw-distance,crowd,ffb,debug-menu $(Arguments @{})"
 Expect 'a ratio replaces the camera choice' (Arguments @{ picture = '21:9' }) "--aspect 21:9 $(Arguments @{})"
-Expect 'Vulkan can be chosen' (Arguments @{ graphics = 'vulkan' }) "--graphics vulkan $(Arguments @{})"
+Expect 'Vulkan can be chosen' (Arguments @{ graphics = 'vulkan' }) ((Arguments @{}) -replace '--vsync on', '--vsync on --graphics vulkan')
 Expect 'PAL ignores a remembered patch file' (Arguments @{ mode = 'pal'; pnach = 'C:\p.pnach' }) (Arguments @{})
 
 $picture = Method 'SetPicture'
