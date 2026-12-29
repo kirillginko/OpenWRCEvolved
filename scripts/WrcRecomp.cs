@@ -34,6 +34,7 @@ internal static class WrcRecomp
         "              [--mods LIST]        igorciz777's options, separated by commas: motion-blur,\n" +
         "                                   draw-distance, crowd, ffb, debug-menu\n" +
         "              [--aspect 16:10|21:9|32:9]  wider picture (experimental)\n" +
+        "              [--graphics vulkan|dx12]    graphics API (the game picks without this)\n" +
         "              [--texture-filter console|aniso2|aniso4|aniso8|aniso16]\n" +
         "              [--mipmaps off|on|trilinear]\n" +
         "              [--picture-look sharp_edges|sharp|crisp_edges|crisp|soft_edges|soft|fsr1]\n\n" +
@@ -87,6 +88,8 @@ internal static class WrcRecomp
                 "off", "Off (original)" },
         new[] { "look", "Scaling to the screen", "sharp_edges", "Sharp + smooth edges", "sharp", "Sharp", "crisp_edges", "Crisp + smooth edges",
                 "crisp", "Crisp", "soft_edges", "Soft + smooth edges", "soft", "Soft", "fsr1", "FSR 1 (experimental)" },
+        new[] { "graphics", "Graphics API", "auto", "Automatic (Direct3D 12 first)", "vulkan", "Vulkan (try this if the game freezes)",
+                "dx12", "Direct3D 12" },
         new[] { "display", "Display", "1280x960", "Window 4:3 (1280 x 960)", "1600x900", "Window 16:9 (1600 x 900)", "fullscreen", "Fullscreen" },
         new[] { "controls", "Controls", "classic", "Classic controller / keyboard", "racing-triggers", "Racing triggers",
                 "wheel", "Wheel and pedals (input only)", "wheel-trace", "Wheel and pedals + USB trace (no force)",
@@ -132,6 +135,7 @@ internal static class WrcRecomp
         AddOption(args, "--mipmaps", Choice(choices, "mipmaps"));
         AddOption(args, "--picture-look", Choice(choices, "look"));
         AddOption(args, "--vsync", "on");
+        if (Choice(choices, "graphics") != "auto") AddOption(args, "--graphics", Choice(choices, "graphics"));
         string display = Choice(choices, "display");
         if (display == "fullscreen") args.Add("--fullscreen");
         else AddOption(args, "--window-size", display);
@@ -384,6 +388,12 @@ internal static class WrcRecomp
                 case "--mipmaps":
                 case "--picture-look":
                     SetPicture(args[i], Value(args, ref i));
+                    break;
+                case "--graphics":
+                    string api = Value(args, ref i);
+                    if (api != "vulkan" && api != "dx12")
+                        throw new ArgumentException("Choose vulkan or dx12 for --graphics.");
+                    Environment.SetEnvironmentVariable("PS2_GPU_BACKEND", api);
                     break;
                 case "--window-size": AddOption(options, "-WindowSize", Value(args, ref i)); break;
                 case "--ntsc": ntsc = true; break;

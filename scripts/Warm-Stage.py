@@ -17,6 +17,46 @@ from pathlib import Path
 LIBRARY_SUFFIX = ".dll" if os.name == "nt" else ".dylib" if sys.platform == "darwin" else ".so"
 
 
+# The rehearsal drives a single stage in these rallies, counted in presses of "right" on the rally
+# screen from Monte Carlo: Monte Carlo, Sweden, Mexico and New Zealand. They built most of the graphics
+# code that eight test runs found. Code that only other stages use is still compiled during play.
+RALLIES = (0, 1, 2, 3)
+RALLY_STEP = 120  # frames that each press on the rally screen adds to the route
+# Printed when the game loads a stage's surface sounds. A route stuck in the menus never prints it.
+STAGE_PROOF = "[iop-tty] SURFACEAUDIO: Loading samples"
+
+
+def route(rally):
+    """The pad presses from power-on to driving SS1 of one rally, on a blank memory card, and its length.
+
+    Frame numbers were checked screen by screen, in PAL and in NTSC.
+    """
+    presses = [
+        # English, no autosave, a three letter name, do not save the profile.
+        "1900:cross:12", "2350:right:12", "2500:cross:12", "5300:cross:12", "5450:cross:12", "5600:cross:12",
+        "5750:down:12", "5900:down:12", "6050:down:12", "6200:down:12", "6350:right:12", "6550:cross:12",
+        "7200:cross:12",
+        # Drive, Single Stage, the unformatted card notice, one player, WRC, the first car and driver.
+        "8000:cross:12", "8400:down:12", "8550:down:12", "8750:cross:12", "9400:cross:12", "10100:cross:12",
+        "10800:cross:12", "11500:cross:12", "12200:cross:12",
+    ]
+    presses += [f"{12800 + step * RALLY_STEP}:right:12" for step in range(1, rally + 1)]
+    shift = rally * RALLY_STEP
+    # The rally, its first stage and "race", then hold the throttle.
+    presses += [f"{frame + shift}:cross:12" for frame in (13100, 13800, 14600, 15600)]
+    presses.append(f"{16200 + shift}:cross:3600")
+    return presses, 20000 + shift
+
+
+def fresh_guest(command, guest):
+    """The same run with its own empty guest folder and blank memory card."""
+    guest.mkdir(exist_ok=True)
+    again = list(command)
+    again[again.index("--game-dir") + 1] = str(guest)
+    again[again.index("--memcard") + 1] = str(guest / "card.ps2")
+    return again
+
+
 def retry_busy(operation):
     """Allow Windows to release an image mapping after the runner exits."""
     for pause in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6):
@@ -66,7 +106,7 @@ def seed(work, source, version):
     """
     if source is None:
         return 0
-    marker = source / f".easy-setup-monte-carlo-v1-{version}"
+    marker = source / f".easy-setup-monte-carlo-v2-{version}"
     try:
         files = marker.read_text(encoding="ascii").splitlines()
     except (OSError, UnicodeError):
@@ -97,6 +137,7 @@ def whole_pass(command, work, env, log, progress):
     guest = work / "boot"
     guest.mkdir(exist_ok=True)
     boot[boot.index("--game-dir") + 1] = str(guest)
+    # The command's --memcard comes after --frames, so the short boot has none.
     whole = dict(env, PS2_EE_LIVE_REUSE="0", PS2_EE_LIVE_QUICK="off")
     prefix = "progress 0.90 " if progress else ""
     print(prefix + "Translating the NTSC code window as a whole", flush=True)
@@ -115,10 +156,7 @@ def second_pass(command, work, env, log, cache, progress):
     """
     first = cache / "easy-setup-first-pass.log"
     shutil.copyfile(log, first)
-    again = work / "second"
-    again.mkdir(exist_ok=True)
-    replay = list(command)
-    replay[replay.index("--game-dir") + 1] = str(again)
+    replay = fresh_guest(command, work / "second")
     threaded = {name: value for name, value in env.items()
                 if name not in ("PS2_THREADS", "PS2_EE_LIVE_BG", "PS2_EE_LIVE_QUICK")}
     prefix = "progress 0.95 " if progress else ""
@@ -144,7 +182,7 @@ def build_counts(work):
 def setup_phase(output):
     if b"[vu-live] final compiler batch finished in " in output:
         return "Closing the setup runner"
-    if b"[ee] stopped after 15000 frames" in output:
+    if b"[ee] stopped after " in output:
         return "Finishing the last VU batch"
     return "Preparing Monte Carlo caches"
 
@@ -173,7 +211,7 @@ def run_bounded(command, work, env, log, progress=False):
                     previous, last_change = state, now
                 report = log.read_bytes()
                 crashed = b"[crash] the program crashed:" in report
-                if not crashed and now - start < 1200 and now - last_change < 240:
+                if not crashed and now - start < 1800 and now - last_change < 240:
                     prefix = "progress 0.90 " if progress else ""
                     detail = f", {ready} cache files, {objects} object files"
                     print(f"{prefix}{setup_phase(report)} ({int(now - start)}s{detail})", flush=True)
@@ -202,7 +240,7 @@ def warm(args):
         return
 
     cache = args.cache
-    marker = cache / f".easy-setup-monte-carlo-v1-{args.version}"
+    marker = cache / f".easy-setup-monte-carlo-v2-{args.version}"
     if marker.is_file():
         try:
             files = marker.read_text(encoding="ascii").splitlines()
@@ -223,8 +261,8 @@ def warm(args):
     if args.progress:
         print("progress 0.90 Preparing Monte Carlo code caches", flush=True)
     else:
-        print("Preparing the first stage. The game window will open after setup. "
-              "This may take several minutes.", flush=True)
+        print("Preparing four rallies, so that play does not stop to compile. The game window will open "
+              "after setup. This can take 10 to 30 minutes, once.", flush=True)
     cache.mkdir(parents=True, exist_ok=True)
     log = cache / "easy-setup-warmup.log"
     recovery = cache / ".prefer-vulkan"
@@ -254,9 +292,9 @@ def warm(args):
             env.update(PS2_GS="software", PS2_WRC_CACHE_ONLY="1")
 
         # Navigate with an empty profile in a disposable guest. All game data comes from the DVD.
-        limit = 15000
+        presses, limit = route(RALLIES[0])
         command = [str(args.runner), "--disc", str(args.disc), "--game-dir", directory,
-                   "--no-record", "--pal", "--frames", str(limit)]
+                   "--no-record", "--pal", "--frames", str(limit), "--memcard", str(work / "card.ps2")]
         if getattr(args, "ntsc_patches", None):
             # The game's own NTSC mode, switched on by the player's patch list (Pnach-Runtime.py), runs
             # on 60 Hz timing and translates different code, so it warms a cache of its own.
@@ -266,17 +304,8 @@ def warm(args):
             # translation, so each new image of the window misses it again. Interpreting it after the
             # second miss made the stage crawl (8 frames in five minutes); translate it each time instead.
             env["PS2_EE_LIVE_REPEATED_INTERPRET"] = "0"
-        for press in (
-            # English, autosave prompt and a temporary name.
-            "1900:cross:12", "3850:cross:12", "4180:cross:12",
-            "5500:cross:12", "5650:cross:12", "5800:cross:12", "5950:cross:12",
-            "6075:cross:12", "6200:down:12", "6350:down:12", "6500:down:12",
-            "6655:down:12", "6850:right:12", "7060:cross:12", "7600:cross:12",
-            # Drive, Single Stage, WRC, then the default car and Monte Carlo SS1.
-            "8200:cross:12", "8500:down:12", "8650:down:12", "8900:cross:12",
-            "9400:cross:12", "10000:cross:12", "10600:cross:12", "11200:cross:12",
-            "11800:cross:12", "12400:cross:12", "13000:cross:12", "13600:cross:550",
-        ):
+        base = list(command)
+        for press in presses:
             command.extend(("--press", press))
         suffix = LIBRARY_SUFFIX
         seeded = seed(work, getattr(args, "seed_cache", None), args.version)
@@ -309,8 +338,7 @@ def warm(args):
             if not (driver_fault or finished):
                 raise
             retry = work / "retry"
-            retry.mkdir()
-            command[command.index("--game-dir") + 1] = str(retry)
+            command = fresh_guest(command, retry)
             shutil.copyfile(log, cache / "easy-setup-first-pass.log")
             prefix = "progress 0.90 " if args.progress else ""
             if driver_fault or (automatic and "on Direct3D 12" in output):
@@ -331,8 +359,28 @@ def warm(args):
         if (not all(libraries.values())
                 or any(not f.stat().st_size for batch in libraries.values() for f in batch)
                 or "[iop-tty] Init Level" not in output
-                or f"stopped after {limit} frames" not in output):
+                or f"stopped after {limit} frames" not in output
+                or STAGE_PROOF not in output):
             raise OSError("The setup run did not reach a stage and produce both code caches.")
+
+        # The other rallies add to the same work folders. One that fails leaves the earlier ones good.
+        for number, rally in enumerate(RALLIES[1:], 2):
+            presses, limit = route(rally)
+            again = fresh_guest(base, work / f"rally-{number}")
+            again[again.index("--frames") + 1] = str(limit)
+            for press in presses:
+                again.extend(("--press", press))
+            prefix = "progress 0.95 " if args.progress else ""
+            print(f"{prefix}Preparing rally {number} of {len(RALLIES)}", flush=True)
+            extra = cache / f"easy-setup-rally-{number}.log"
+            try:
+                run_bounded(again, work, env, extra, args.progress)
+                reached = STAGE_PROOF in extra.read_text(encoding="utf-8", errors="replace")
+            except (OSError, subprocess.SubprocessError):
+                reached = False
+            if not reached:
+                print(f"Could not prepare rally {number}; play compiles it instead. See {extra.name}.", file=sys.stderr)
+        libraries = {kind: sorted((work / kind).glob(f"????????-*{suffix}")) for kind in ("ee", "vu")}
 
         written = []
         for kind, generated in libraries.items():

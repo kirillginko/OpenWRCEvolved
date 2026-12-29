@@ -208,7 +208,7 @@ try {
     $env:PS2_VU_CXX = $compiler
     $env:PS2_VU_DEFER_XGKICK = '1'
     $env:PS2_EE_LIVE_REPEATED_INTERPRET = '1'
-    $prepared = Join-Path $runtime ".easy-setup-monte-carlo-v1-$($identity.version)"
+    $prepared = Join-Path $runtime ".easy-setup-monte-carlo-v2-$($identity.version)"
     if ($identity.serial -eq 'SCES-53247' -and (Test-Path -LiteralPath $prepared -PathType Leaf)) {
         if (!$env:PS2_EE_INTERACTIVE) { $env:PS2_EE_INTERACTIVE = '1' }
         if ($Headless -and !$env:PS2_VU_LIVE_DRAIN) { $env:PS2_VU_LIVE_DRAIN = '1' }

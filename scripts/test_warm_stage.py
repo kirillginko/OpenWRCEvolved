@@ -30,7 +30,7 @@ class StageTests(unittest.TestCase):
             (work / kind).mkdir()
             (work / kind / ("12345678-unit" + stage.LIBRARY_SUFFIX)).write_bytes(b"exe")
         (work / "ee/12345678-whole-unit.mark").touch()
-        log.write_text("[iop-tty] Init Level\nstopped after 15000 frames\n")
+        log.write_text("[iop-tty] Init Level\n" + stage.STAGE_PROOF + "\nstopped after 20000 frames\n")
 
     def test_ntsc_warmup_uses_patches_and_translates_repeated_misses(self):
         patches = self.root / "patches.txt"
@@ -43,11 +43,15 @@ class StageTests(unittest.TestCase):
             for kind in ("ee", "vu"):
                 (work / kind).mkdir(exist_ok=True)
                 (work / kind / f"0123abcd-{len(calls)}{stage.LIBRARY_SUFFIX}").write_bytes(b"x")
-            log.write_text("[iop-tty] Init Level\nstopped after 15000 frames\n")
+            log.write_text("[iop-tty] Init Level\n" + stage.STAGE_PROOF + "\nstopped after 20000 frames\n")
 
         with patch.object(stage, "run_bounded", side_effect=simulate):
             stage.warm(self.args)
-        (boot, whole), (command, env), (replay, threaded) = calls
+        (boot, whole), (command, env), (replay, threaded), *others = calls
+        self.assertEqual(len(others), len(stage.RALLIES) - 1)
+        for extra, _ in others:
+            self.assertEqual(extra[extra.index("--patches") + 1], str(patches))
+        self.assertNotIn("--memcard", boot)
         self.assertEqual(boot[boot.index("--frames") + 1], "400")
         self.assertNotIn("--press", boot)
         self.assertEqual(boot[boot.index("--patches") + 1], str(patches))
@@ -61,7 +65,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual(env["PS2_THREADS"], "0")
         self.assertNotIn("PS2_THREADS", threaded)
         self.assertNotEqual(command[command.index("--game-dir") + 1], replay[replay.index("--game-dir") + 1])
-        listed = (self.root / ".easy-setup-monte-carlo-v1-2.00").read_text(encoding="ascii").split()
+        listed = (self.root / ".easy-setup-monte-carlo-v2-2.00").read_text(encoding="ascii").split()
         self.assertIn(f"ee/0123abcd-1{stage.LIBRARY_SUFFIX}", listed)
         self.assertIn(f"ee/0123abcd-2{stage.LIBRARY_SUFFIX}", listed)
         self.assertIn(f"ee/0123abcd-3{stage.LIBRARY_SUFFIX}", listed)
@@ -77,7 +81,7 @@ class StageTests(unittest.TestCase):
         (source / "vu" / f"89abcdef-2{suffix}").write_bytes(b"vu")
         (source / "ee" / f"0123abcd-stray{suffix}").write_bytes(b"not listed")
         self.assertEqual(stage.seed(work, source, "2.00"), 0)  # no finished marker: nothing to start from
-        (source / ".easy-setup-monte-carlo-v1-2.00").write_text(
+        (source / ".easy-setup-monte-carlo-v2-2.00").write_text(
             f"ee/0123abcd-1{suffix}\nee/0123abcd-whole-00100000_0.mark\nvu/89abcdef-2{suffix}\n../outside\n", encoding="ascii")
         self.assertEqual(stage.seed(work, source, "2.00"), 3)
         self.assertEqual((work / "ee" / f"0123abcd-1{suffix}").read_bytes(), b"ee")
@@ -96,7 +100,7 @@ class StageTests(unittest.TestCase):
                 command, work, env, *_ = run.call_args.args
                 self.assertNotIn("--window", command)
                 self.assertNotIn("--frames-dir", command)
-                self.assertEqual(command[command.index("--frames") + 1], "15000")
+                self.assertGreaterEqual(int(command[command.index("--frames") + 1]), 20000)
                 if api:
                     self.assertEqual(env["PS2_GPU_BACKEND"], api)
                     self.assertNotIn("PS2_GS", env)
@@ -121,8 +125,56 @@ class StageTests(unittest.TestCase):
         with patch.object(stage, "run_bounded", side_effect=self.simulate) as run:
             stage.warm(self.args)
             stage.warm(self.args)
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, len(stage.RALLIES))
         self.assertTrue(marker.exists())
+
+    def test_each_rally_starts_from_a_fresh_guest_and_blank_card(self):
+        cards, guests, rights = [], [], []
+
+        def simulate(command, work, env, log, progress):
+            card = Path(command[command.index("--memcard") + 1])
+            self.assertFalse(card.exists())
+            card.write_bytes(b"used")
+            cards.append(card)
+            guests.append(command[command.index("--game-dir") + 1])
+            rights.append(sum(press.endswith(":right:12") for press in command))
+            self.simulate(command, work, env, log, progress) if len(cards) == 1 else None
+
+        with patch.object(stage, "run_bounded", side_effect=simulate):
+            stage.warm(self.args)
+        self.assertEqual(len(set(cards)), len(stage.RALLIES))
+        self.assertEqual(len(set(guests)), len(stage.RALLIES))
+        # Each rally is one more press to the right on the rally screen.
+        self.assertEqual([count - rights[0] for count in rights], list(stage.RALLIES))
+
+    def test_a_run_that_never_reaches_a_stage_is_not_a_prepared_cache(self):
+        def menus_only(command, work, env, log, progress):
+            self.simulate(command, work, env, log, progress)
+            log.write_text("[iop-tty] Init Level\nstopped after 20000 frames\n")
+
+        with patch.object(stage, "run_bounded", side_effect=menus_only):
+            with self.assertRaisesRegex(OSError, "reach a stage"):
+                stage.warm(self.args)
+        self.assertFalse(list(self.root.glob(".easy-setup-*")))
+
+    def test_a_later_rally_that_fails_keeps_the_first(self):
+        calls = []
+
+        def second_fails(command, work, env, log, progress):
+            calls.append(command)
+            if len(calls) == 2:
+                raise subprocess.CalledProcessError(1, "runner")
+            if len(calls) == 1:
+                self.simulate(command, work, env, log, progress)
+            else:
+                log.write_text(stage.STAGE_PROOF)
+
+        with patch.object(stage, "run_bounded", side_effect=second_fails), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            stage.warm(self.args)
+        self.assertEqual(len(calls), len(stage.RALLIES))
+        self.assertIn("rally 2", errors.getvalue())
+        self.assertTrue(list(self.root.glob(".easy-setup-*")))
 
     def test_first_module_build_counts_as_progress_before_linking(self):
         src = self.root / "ee/work-1234/src"
@@ -136,7 +188,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual(stage.build_counts(self.root), (1, 2))
 
     def test_progress_distinguishes_worker_drain_and_shutdown(self):
-        stopped = b"[ee] stopped after 15000 frames, frame limit reached"
+        stopped = b"[ee] stopped after 20000 frames, frame limit reached"
         self.assertEqual(stage.setup_phase(b"[iop-tty] Init Level"), "Preparing Monte Carlo caches")
         self.assertEqual(stage.setup_phase(stopped), "Finishing the last VU batch")
         finished = stopped + b"\n[vu-live] final compiler batch finished in 121 ms"
@@ -144,18 +196,21 @@ class StageTests(unittest.TestCase):
 
     def test_slow_drain_replays_once_with_private_cache(self):
         def slow(command, work, env, log, progress):
+            if "rally-" in command[command.index("--game-dir") + 1]:
+                log.write_text(stage.STAGE_PROOF)
+                return
             if (work / "retry").is_dir():
                 self.assertEqual(command[command.index("--game-dir") + 1], str(work / "retry"))
                 self.assertTrue(list((work / "vu").glob("12345678-unit.*")))
                 self.assertFalse(list(self.root.glob(".easy-setup-*")))
-                log.write_text("[iop-tty] Init Level\nstopped after 15000 frames\n")
+                log.write_text("[iop-tty] Init Level\n" + stage.STAGE_PROOF + "\nstopped after 20000 frames\n")
                 return
             self.simulate(command, work, env, log, progress)
             raise subprocess.TimeoutExpired("runner", 1202)
 
         with patch.object(stage, "run_bounded", side_effect=slow) as run:
             stage.warm(self.args)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 1 + len(stage.RALLIES))
         self.assertTrue(list(self.root.glob(".easy-setup-*")))
 
     def test_failed_retry_keeps_cache_unpublished(self):
@@ -212,7 +267,7 @@ class StageTests(unittest.TestCase):
 
         with patch.dict(os.environ, PS2_GPU_BACKEND=""), patch.object(stage, "run_bounded", side_effect=driver) as run:
             stage.warm(self.args)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 1 + len(stage.RALLIES))
         self.assertFalse((self.root / "ee/87654321-failed.dll").exists())
         self.assertTrue(list(self.root.glob(".easy-setup-*")))
 
@@ -222,12 +277,12 @@ class StageTests(unittest.TestCase):
         with patch.object(stage, "run_bounded", side_effect=self.simulate) as run:
             stage.warm(self.args)
             stage.warm(self.args)
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, len(stage.RALLIES))
             library = next((self.root / "ee").glob("*-unit.*"))
             library.write_bytes(b"")
             stage.warm(self.args)
             self.assertEqual(library.read_bytes(), b"exe")
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 2 * len(stage.RALLIES))
 
     def test_locked_source_and_stale_target_of_equal_size(self):
         source, target = self.root / "a.dll", self.root / "b.dll"

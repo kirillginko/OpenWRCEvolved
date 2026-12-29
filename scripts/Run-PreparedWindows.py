@@ -112,7 +112,7 @@ def launch(args, disc, backend, identity, slot):
     env.update(TEMP=str(temp), TMP=str(temp), PS2_EE_LIVE=str(cache / "ee"),
                PS2_VU_LIVE=str(cache / "vu"), PS2_VU_CXX=str(compiler),
                PS2_VU_DEFER_XGKICK="1", PS2_EE_LIVE_REPEATED_INTERPRET="1")
-    prepared = cache / f".easy-setup-monte-carlo-v1-{identity['version']}"
+    prepared = cache / f".easy-setup-monte-carlo-v2-{identity['version']}"
     if identity["serial"] == "SCES-53247" and prepared.is_file():
         env.setdefault("PS2_EE_INTERACTIVE", "1")
         if args.Headless:
